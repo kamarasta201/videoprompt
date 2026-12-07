@@ -1,0 +1,27 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Video to Prompt - Baru</title>
+<style>body{font-family:system-ui,sans-serif;max-width:900px;margin:20px auto;padding:0 16px}input,textarea,select{font-family:inherit}textarea{width:100%}button{padding:8px 14px;cursor:pointer;margin:4px 0}pre{white-space:pre-wrap;background:#f6f6f6;padding:12px;border-radius:8px}.card{border:1px solid #ddd;border-radius:10px;padding:14px;margin:12px 0}</style></head>
+<body><h1>Video to Prompt (Baru + SQLite Library)</h1><p>Server: http://localhost:3000 | Model Gemini: gemini-3.5-flash-lite | Model Vidgen: gemini-omni-1.2-unlimited</p>
+<div class="card"><h2>API Keys</h2>
+Gemini Keys (1 per baris, bisa dari akun lain, gak perlu Google One):<br>
+<textarea id="geminiKey" rows="4" style="width:60%;padding:6px" placeholder="AIza... akun 1&#10;AIza... akun 2&#10;AIza... akun 3"></textarea><br>
+<span style="font-size:12px;color:#666">Pisah per baris. Kalau 1 key kena rate limit, otomatis pindah ke key berikutnya (round robin).</span><br><br>
+Vidgen Key (vg_...): <input id="vidgenKey" type="password" style="width:60%;padding:6px"><br><br>
+<button onclick="saveKeys()">Save Keys</button> <span style="font-size:12px;color:#666">Tersimpan di localStorage, bukan di chat.</span></div>
+<div class="card"><h2>Buat MV dari Lagu</h2>
+<div id="charactersWrap"></div>
+<button onclick="addCharacterSlot()">+ Tambah Karakter</button><br><br>
+Perspektif: <select id="perspective"><option value="">Pilih perspektif</option></select><br><br>
+Relationship: <input id="relationship" placeholder="misal: teman satu kost" style="width:60%;padding:6px"><br><br>
+Song Data (paste teks, bukan slider):<br><textarea id="songData" rows="4" placeholder="Key Eb major, BPM 108, Camelot 5B, Danceability 41%, Happiness 65%, Sadness 86%, Relaxed 69%, Aggressiveness 8%"></textarea><br><br>
+Lyrics (ketik manual, bisa Indonesia / Jepang / apa saja):<br><textarea id="lyrics" rows="6" placeholder="Paste lirik di sini..."></textarea><br><br>
+<button id="paletteBtn" onclick="makePalette()">Buat Palette (Step 1)</button>
+<div id="paletteBox" style="margin:10px 0"></div>
+<button id="mvBtn1" onclick="makeMVScene(1)">Buat Scene 1 (Step 2)</button>
+<button id="mvBtn2" onclick="makeMVScene(2)">Buat Scene 2 (Step 3)</button>
+<pre id="mvOutput">Prompt MV akan muncul di sini...</pre>
+<h3>Vidgen - Generate Video</h3>
+<button onclick="generateVidgenVideo(0)">Generate Video Scene 1</button>
+<button onclick="generateVidgenVideo(1)">Generate Video Scene 2</button>
+<div style="display:none"><div id="chunk0-prompt"></div><div id="chunk1-prompt"></div></div>
+</div>
+<script src="/app.js"></script></body></html>

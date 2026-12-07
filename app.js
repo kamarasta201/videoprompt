@@ -1,0 +1,365 @@
+// app.js - Video to Prompt + SQLite Library + Remark + Thumbnail Kompress
+let mvCharacters = []; window.mvCharacters = mvCharacters;
+let lockedPalette = [];
+let currentJobId = null;
+let vidgenApiKey = localStorage.getItem('vidgenApiKey') || '';
+let geminiKeys = JSON.parse(localStorage.getItem('geminiKeys') || '[]');
+if (!geminiKeys.length && localStorage.getItem('geminiApiKey')) geminiKeys = [localStorage.getItem('geminiApiKey')];
+let geminiApiKey = geminiKeys[0] || '';
+let geminiKeyIndex = 0;
+function getNextGeminiKey(){
+  if (!geminiKeys.length) return geminiApiKey;
+  const k = geminiKeys[geminiKeyIndex % geminiKeys.length];
+  geminiKeyIndex = (geminiKeyIndex + 1) % geminiKeys.length;
+  return k;
+}
+function saveKeys(){
+  const gRaw = document.getElementById('geminiKey')?.value || '';
+  // Bisa 1 key atau banyak, pisah per baris, buang yang kosong
+  geminiKeys = gRaw.split('\n').map(s=>s.trim()).filter(Boolean);
+  if (geminiKeys.length) { localStorage.setItem('geminiKeys', JSON.stringify(geminiKeys)); geminiApiKey = geminiKeys[0]; }
+  const v = document.getElementById('vidgenKey')?.value;
+  if(v){ vidgenApiKey=v; localStorage.setItem('vidgenApiKey', v); }
+  alert(`Key tersimpan: ${geminiKeys.length} Gemini key`);
+}
+window.mvCharacters = mvCharacters;
+
+function saveKeys(){
+  const g = document.getElementById('geminiKey')?.value;
+  const v = document.getElementById('vidgenKey')?.value;
+  if(g){ geminiApiKey=g; localStorage.setItem('geminiApiKey', g); }
+  if(v){ vidgenApiKey=v; localStorage.setItem('vidgenApiKey', v); }
+  alert('Key tersimpan');
+}
+function makeThumbnail(dataUrl, maxSize=150, quality=0.7){
+  return new Promise((resolve, reject)=>{
+    const img = new Image();
+    img.onload = ()=>{
+      const canvas = document.createElement('canvas');
+      let w = img.width, h = img.height;
+      if (w > h) { if (w > maxSize) { h = h * maxSize / w; w = maxSize; } }
+      else { if (h > maxSize) { w = w * maxSize / h; h = maxSize; } }
+      canvas.width = Math.round(w); canvas.height = Math.round(h);
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const out = canvas.toDataURL('image/jpeg', quality);
+      resolve(out.split(',')[1]);
+    };
+    img.onerror = reject;
+    img.src = dataUrl;
+  });
+}
+
+async function saveCharacterToLibrary(idx){
+  const c = mvCharacters[idx];
+  if (!c || !c.name || !c.base64) return; // Belum lengkap, jangan save dulu
+  try {
+    // Benerin thumbnail-nya dulu, jangan kirim yang full
+    let thumbToSave = c.thumbnail || '';
+    // Kalau thumbnail kosong ATAU kegedean (>30KB = ke-save full, bukan yang 150px), bikin ulang dari base64
+    if (!thumbToSave || thumbToSave.length > 30000) {
+      try {
+        thumbToSave = await makeThumbnail('data:image/jpeg;base64,' + c.base64, 150, 0.7);
+        c.thumbnail = thumbToSave;
+        console.log('Thumbnail dibikin ulang, kecil:', thumbToSave.length, 'karakter');
+      } catch(e){ console.log('Gagal bikin thumbnail, kirim kosong aja:', e.message); thumbToSave = ''; }
+    }
+    const r = await fetch('/api/characters', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: c.name, gender: c.gender||'', remark: c.remark||'', assetId: c.assetId||'', assetUrl: c.assetUrl||'', base64: c.base64, thumbnail: thumbToSave })
+    });
+    const d = await r.json();
+    console.log('Tersimpan ke SQLite:', c.name, c.remark, d);
+    loadCharacterLibrary(); // Refresh dropdown + thumbnail biar langsung muncul
+  } catch(e){ console.log('Gagal save ke SQLite:', e.message); }
+}
+
+function addCharacterSlot(){
+  const wrap = document.getElementById('charactersWrap');
+  const idx = mvCharacters.length;
+  mvCharacters.push({ name:'', gender:'', remark:'', base64:'', thumbnail:'', assetId:'', assetUrl:'' });
+  window.mvCharacters = mvCharacters;
+  const div = document.createElement('div');
+  div.className='char-slot'; div.style.cssText='border:1px solid #ddd;padding:10px;margin:8px 0;border-radius:8px';
+  div.innerHTML = `<b>Karakter ${idx+1}</b><br>
+    <select class="char-library" ... onchange="pickFromLibrary(this, this.value)">
+    <div class="char-library-list" style="display:flex;gap:8px;flex-wrap:wrap;margin:6px 0"></div>
+    <input type="text" placeholder="Nama, misal Kams" class="char-name" style="width:45%;padding:6px;margin:4px">
+    <input type="text" placeholder="Gender / pronoun, misal he/him" class="char-gender" style="width:45%;padding:6px;margin:4px"><br>
+    <input type="text" placeholder="Remark, misal: topi biru, rambut berantakan, versi hujan" class="char-remark" style="width:95%;padding:6px;margin:4px"><br>
+    <input type="file" accept="image/*" class="char-sheet">
+    <span class="char-status" style="font-size:12px;color:#666">Belum upload</span>
+    <br><button type="button" onclick="saveCharacterToLibrary(${idx})" style="margin-top:6px;padding:6px 10px">💾 Simpan ke Library (SQLite)</button>
+    `;
+    
+  div.querySelector('.char-name').addEventListener('change', e=>{ mvCharacters[idx].name=e.target.value; window.mvCharacters=mvCharacters; refreshPerspective(); saveCharacterToLibrary(idx); });
+  div.querySelector('.char-gender').addEventListener('input', e=>{ mvCharacters[idx].gender=e.target.value; });
+  div.querySelector('.char-remark').addEventListener('change', e=>{ mvCharacters[idx].remark=e.target.value; saveCharacterToLibrary(idx); });
+  div.querySelector('.char-sheet').addEventListener('change', async e=>{
+    const f=e.target.files[0]; if(!f) return;
+    const r=new FileReader();
+    r.onload=async()=>{
+      const fullBase64 = r.result.split(',')[1];
+      mvCharacters[idx].base64 = fullBase64;
+      mvCharacters[idx].assetId = ''; mvCharacters[idx].assetUrl = '';
+      window.mvCharacters = mvCharacters;
+      div.querySelector('.char-status').textContent='OK: '+f.name;
+      try {
+        const thumb = await makeThumbnail(r.result, 150, 0.7);
+        mvCharacters[idx].thumbnail = thumb;
+        saveCharacterToLibrary(idx);
+        let img = div.querySelector('.char-thumb-preview');
+        if (!img) { img = document.createElement('img'); img.className='char-thumb-preview'; img.style.cssText='width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid #ccc;margin-top:6px;display:block'; div.appendChild(img); }
+        img.src = 'data:image/jpeg;base64,' + thumb;
+      } catch(err){ console.log('Thumbnail gagal:', err.message); }
+    };
+    r.readAsDataURL(f);
+  });
+  wrap.appendChild(div);
+  refreshPerspective();
+  loadCharacterLibrary();
+}
+function refreshPerspective(){
+  const sel=document.getElementById('perspective');
+  if(!sel) return;
+  const cur=sel.value;
+  sel.innerHTML='<option value="">Pilih perspektif</option>';
+  mvCharacters.forEach(c=>{ if(c.name){ const o=document.createElement('option'); o.value=c.name; o.textContent=c.name; sel.appendChild(o); } });
+  if(cur) sel.value=cur;
+}
+async function loadCharacterLibrary(){
+  try {
+    const r = await fetch('/api/characters');
+    const d = await r.json();
+    const list = d.characters || [];
+    console.log('Load Library, dapet:', list.length, 'karakter');
+    const countEl = document.getElementById('libCount');
+    if (countEl) countEl.textContent = `Library: ${list.length} karakter di DB`;
+
+    // 1. Isi DROPDOWN dulu, jangan digabung sama thumbnail, biar kalau thumbnail error, dropdown tetep keisi
+    document.querySelectorAll('.char-library').forEach(sel => {
+      const cur = sel.value;
+      sel.innerHTML = '<option value="">-- Pilih dari Library (SQLite) --</option>';
+      list.forEach(c => {
+        const o = document.createElement('option');
+        o.value = c.id;
+        o.textContent = `${c.name} - ${c.remark||'tanpa remark'}`;
+        sel.appendChild(o);
+      });
+      if (cur) sel.value = cur;
+    });
+
+    // 2. Baru isi THUMBNAIL, dibungkus try-catch sendiri, biar kalau error, gak ngerusak dropdown
+    try {
+      const allSlots = Array.from(document.querySelectorAll('.char-slot'));
+      document.querySelectorAll('.char-library-list').forEach(box => {
+        box.innerHTML = '';
+        const slotEl = box.closest('.char-slot');
+        const slotIdx = allSlots.indexOf(slotEl);
+        const selChar = mvCharacters[slotIdx];
+        list.forEach(c => {
+          const item = document.createElement('div');
+          const isSelected = selChar && selChar.name === c.name && selChar.remark === c.remark;
+          item.style.cssText = `cursor:pointer;border:2px solid ${isSelected ? '#22c55e' : '#ddd'};border-radius:8px;padding:4px;text-align:center;width:84px`;
+          const thumb = (c.thumbnail && c.thumbnail.length < 30000) ? c.thumbnail : '';
+          item.innerHTML = `${thumb ? `<img src="data:image/jpeg;base64,${thumb}" style="width:72px;height:72px;object-fit:cover;border-radius:6px">` : `<div style="width:72px;height:72px;background:#eee;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:10px">No thumb</div>`}<div style="font-size:11px;font-weight:bold">${c.name}</div><div style="font-size:10px;color:#666">${c.remark||''}</div><div style="font-size:10px;color:${isSelected ? '#16a34a' : '#999'}">${isSelected ? '✓ Terpilih' : 'Klik untuk pilih'}</div>`;
+          item.onclick = (e) => { pickFromLibrary(e.currentTarget, c.id); };
+          box.appendChild(item);
+        });
+      });
+    } catch(e){ console.log('Thumbnail list error, dropdown tetep jalan:', e.message); }
+
+  } catch(e){ console.log('Load Library gagal:', e.message); }
+}
+
+async function pickFromLibrary(elOrIdx, id){
+  if (!id) return;
+  // Cari slot-nya dari elemen-nya, bukan dari angka idx yang bisa ketuker
+  let idx = -1;
+  let slot = null;
+  if (typeof elOrIdx === 'number') {
+    idx = elOrIdx;
+    slot = document.querySelectorAll('.char-slot')[idx];
+  } else {
+    // elOrIdx itu elemen dropdown / thumbnail yang diklik
+    slot = elOrIdx.closest ? elOrIdx.closest('.char-slot') : null;
+    if (!slot && elOrIdx.parentElement) slot = elOrIdx.parentElement.closest('.char-slot');
+    const allSlots = Array.from(document.querySelectorAll('.char-slot'));
+    idx = allSlots.indexOf(slot);
+  }
+  if (idx < 0 || !slot) return;
+
+  const r = await fetch(`/api/characters/${id}`);
+  const d = await r.json();
+  const c = d.character;
+  if (!c) return;
+
+  // Cuma isi slot yang ini doang, JANGAN sentuh slot lain
+  mvCharacters[idx].name = c.name;
+  mvCharacters[idx].gender = c.gender || '';
+  mvCharacters[idx].remark = c.remark || '';
+  mvCharacters[idx].assetId = c.assetId;
+  mvCharacters[idx].assetUrl = c.assetUrl;
+  mvCharacters[idx].base64 = c.base64;
+  mvCharacters[idx].thumbnail = c.thumbnail;
+  window.mvCharacters = mvCharacters;
+
+  // Cuma isi input di slot ini doang
+  const nameEl = slot.querySelector('.char-name');
+  const genderEl = slot.querySelector('.char-gender');
+  const remarkEl = slot.querySelector('.char-remark');
+  const statusEl = slot.querySelector('.char-status');
+  if (nameEl) nameEl.value = c.name;
+  if (genderEl) genderEl.value = c.gender || '';
+  if (remarkEl) remarkEl.value = c.remark || '';
+  if (statusEl) statusEl.textContent = 'OK dari Library: ' + c.name + ' (' + (c.remark||'') + ') - assetId sudah ada';
+  let img = slot.querySelector('.char-thumb-preview');
+  if (!img) { img = document.createElement('img'); img.className='char-thumb-preview'; img.style.cssText='width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid #ccc;margin-top:6px;display:block'; slot.appendChild(img); }
+  if (c.thumbnail && c.thumbnail.length < 30000) img.src = 'data:image/jpeg;base64,' + c.thumbnail;
+
+  refreshPerspective();
+  // Jangan panggil loadCharacterLibrary() di sini yang nge-reset dropdown lain, cukup refresh thumbnail list-nya aja kalau perlu
+}
+
+async function makePalette(){
+  const lyrics=document.getElementById('lyrics')?.value||'';
+  const songData=document.getElementById('songData')?.value||'';
+  if(!geminiKeys.length && !geminiApiKey) return alert('Isi Gemini API Key dulu');
+  const btn=document.getElementById('paletteBtn'); btn.disabled=true; btn.textContent='Membuat palette...';
+  try{
+    let d = null;
+    const keysToTry = geminiKeys.length ? [...geminiKeys] : [geminiApiKey];
+    for (let i = 0; i < keysToTry.length; i++) {
+      const keyToUse = getNextGeminiKey();
+      btn.textContent = `Membuat palette (Key ${i+1}/${keysToTry.length})...`;
+      console.log(`Palette coba Key ${i+1}/${keysToTry.length}...`);
+      const r = await fetch('/api/make-palette', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({geminiApiKey: keyToUse, songData, lyrics})});
+      d = await r.json();
+      if (!d.error) break;
+      if (String(d.error).toLowerCase().includes('rate limit') || String(d.error).toLowerCase().includes('429')) {
+        console.log(`Palette Key ${i+1} kena rate limit, pindah ke key berikutnya...`);
+        continue;
+      }
+      break;
+    }
+    if (d?.error) throw new Error(d.error);
+    lockedPalette=d.palette||[];
+    const box=document.getElementById('paletteBox');
+    box.innerHTML = lockedPalette.map(h=>`<div style="display:inline-block;margin:4px;text-align:center"><div style="width:48px;height:48px;background:${h};border-radius:8px;border:1px solid #ccc"></div><div style="font-size:11px">${h}</div><button onclick="navigator.clipboard.writeText('${h}')">Copy</button></div>`).join('') + `<div style="font-size:12px;color:#555;margin-top:6px">${d.reason||''} - Palette terkunci, akan dipakai di MV.</div>`;
+  }catch(e){ alert('Error: '+e.message); }
+  btn.disabled=false; btn.textContent='Buat Palette (Step 1)';
+}
+async function makeMV(){
+  const g=document.getElementById('geminiKey')?.value || geminiApiKey;
+  const lyrics=document.getElementById('lyrics')?.value||'';
+  const songData=document.getElementById('songData')?.value||'';
+  const perspective=document.getElementById('perspective')?.value||'';
+  const relationship=document.getElementById('relationship')?.value||'';
+  if(!g) return alert('Isi Gemini API Key dulu');
+  if(!lockedPalette.length) return alert('Buat Palette dulu (Step 1), baru Buat Prompt MV (Step 2)');
+  const chars=mvCharacters.filter(c=>c.name).map(c=>({name:c.name,gender:c.gender}));
+  const btn=document.getElementById('mvBtn'); btn.disabled=true; btn.textContent='Membuat MV...';
+  try{
+    const r=await fetch('/api/make-mv',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({geminiApiKey:g,lyrics,characters:chars,perspective,relationship,songData,palette:lockedPalette})});
+    const d=await r.json();
+    if(d.error) throw new Error(d.error);
+    let displayText = d.text||'';
+    document.getElementById('mvOutput').textContent = displayText;
+    const parts=(displayText||'').split(/(?=Scene 2)/i);
+    document.getElementById('chunk0-prompt').textContent = parts[0]||displayText||'';
+    document.getElementById('chunk1-prompt').textContent = parts[1] ? ('Scene 2'+parts[1]) : '';
+  }catch(e){ alert('Error: '+e.message); }
+  btn.disabled=false; btn.textContent='Buat Prompt MV (Step 2)';
+}
+
+async function makeMVScene(sceneNum){
+  // JANGAN ambil dari input langsung, ambil dari library key yang udah di-save
+  const lyrics=document.getElementById('lyrics')?.value||'';
+  const perspective=document.getElementById('perspective')?.value||'';
+  const relationship=document.getElementById('relationship')?.value||'';
+  if(!geminiKeys.length && !geminiApiKey) return alert('Isi Gemini API Key dulu');
+  if(!lockedPalette.length) return alert('Buat Palette dulu (Step 1)');
+  const chars=mvCharacters.filter(c=>c.name).map(c=>({name:c.name,gender:c.gender}));
+  const btn=document.getElementById(sceneNum===1 ? 'mvBtn1' : 'mvBtn2');
+  btn.disabled=true; btn.textContent='Membuat Scene '+sceneNum+'...';
+  try{
+    let d = null;
+    let lastError = '';
+    // Coba semua key di library, 1 per 1, sampai dapet yang gak kena rate limit
+    const keysToTry = geminiKeys.length ? [...geminiKeys] : [geminiApiKey];
+    for (let i = 0; i < keysToTry.length; i++) {
+      const keyToUse = getNextGeminiKey();
+      btn.textContent = `Membuat Scene ${sceneNum} (Key ${i+1}/${keysToTry.length})...`;
+      console.log(`Coba Key ${i+1}/${keysToTry.length} untuk Scene ${sceneNum}...`);
+      const r = await fetch('/api/make-mv-scene', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({geminiApiKey: keyToUse, lyrics, characters: chars, perspective, relationship, palette: lockedPalette, scene: sceneNum})});
+      d = await r.json();
+      if (!d.error) break; // Berhasil, berhenti, gak perlu coba key berikutnya
+      lastError = d.error;
+      // Kalau kena rate limit, lanjut ke key berikutnya, jangan berhenti
+      if (String(d.error).toLowerCase().includes('rate limit') || String(d.error).toLowerCase().includes('429')) {
+        console.log(`Key ${i+1} kena rate limit, pindah ke key berikutnya...`);
+        continue;
+      }
+      // Kalau error lain (bukan rate limit), berhenti, jangan buang-buang key
+      break;
+    }
+    if (d?.error) throw new Error(d.error);
+    if (!d) throw new Error(lastError || 'Gagal, coba lagi');
+
+    // Tampilin di tempat masing-masing, jangan digabung dulu
+    document.getElementById(sceneNum===1 ? 'chunk0-prompt' : 'chunk1-prompt').textContent = d.text||'';
+    document.getElementById('mvOutput').textContent =
+      (document.getElementById('chunk0-prompt').textContent||'') + '\n\n---\n\n' + (document.getElementById('chunk1-prompt').textContent||'');
+  }catch(e){ alert('Error: '+e.message); }
+  btn.disabled=false; btn.textContent='Buat Scene '+sceneNum;
+}
+
+async function generateVidgenVideo(sceneIndex){
+  const apiKey = vidgenApiKey || localStorage.getItem('vidgenApiKey') || document.getElementById('vidgenKey')?.value;
+  if(!apiKey) return alert('Isi Vidgen API Key dulu');
+  const promptChunks=[document.getElementById('chunk0-prompt')?.innerText, document.getElementById('chunk1-prompt')?.innerText];
+  if(!promptChunks[sceneIndex]) return alert('Prompt tidak ditemukan - Buat Prompt MV dulu');
+  const validChars=(window.mvCharacters||mvCharacters||[]).filter(c=>c.base64 && c.name);
+  if(validChars.length===0) return alert('Upload character sheet dulu di tab Buat MV (Browse + isi Nama) atau pilih dari Library');
+  const charsToSend=validChars.slice(0,3);
+  const charNames=charsToSend.map(c=>c.name);
+  const btn=event.target; btn.disabled=true; btn.innerText='Uploading to Vidgen...';
+  try{
+    const references=[];
+    for(const ch of charsToSend){
+      if (ch.assetId) {
+        console.log('Pakai ulang assetId untuk', ch.name, ch.assetId);
+        references.push({assetId: ch.assetId, url: ch.assetUrl});
+        continue;
+      }
+      const uploadRes=await fetch('/api/vidgen/upload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vidgenApiKey:apiKey,file:{base64:ch.base64}})});
+      const uploadData=await uploadRes.json();
+      if(!uploadData.asset && !uploadData.id) throw new Error('Upload failed untuk '+ch.name+': '+(uploadData.error||JSON.stringify(uploadData).slice(0,200)));
+      const assetId=(uploadData.asset&&uploadData.asset.id)||uploadData.id;
+      const assetUrl=(uploadData.asset&& (uploadData.asset.file_url || uploadData.asset.url)) || uploadData.file_url || uploadData.url;
+      ch.assetId = assetId; ch.assetUrl = assetUrl;
+      try { await fetch('/api/characters', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: ch.name, gender: ch.gender||'', remark: ch.remark||'', assetId, assetUrl, base64: ch.base64, thumbnail: ch.thumbnail||'' }) }); loadCharacterLibrary(); } catch(e){ console.log('Gagal simpan ke library:', e.message); }
+      references.push({assetId, url: assetUrl});
+    }
+    const generateRes=await fetch('/api/vidgen/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vidgenApiKey:apiKey,prompt:promptChunks[sceneIndex],references,characterNames:charNames,duration:'15',ratio:'16:9',palette:lockedPalette})});
+    const genData=await generateRes.json();
+    if(!genData.jobId) throw new Error(genData.error||'Generate gagal');
+    currentJobId=genData.jobId; btn.innerText='Queued...';
+    const poll=setInterval(async()=>{
+      try{
+        const jobRes=await fetch(`/api/vidgen/jobs/${currentJobId}?vidgenApiKey=${apiKey}`);
+        const jobData=await jobRes.json();
+        btn.innerText=jobData.status||'Processing...';
+        if(jobData.status==='Succeeded'||jobData.status==='succeeded'){ clearInterval(poll); btn.disabled=false; btn.innerHTML=`<video controls src="${jobData.resultUrl}" style="width:100%"></video> <a href="${jobData.resultUrl}" target="_blank">Download</a>`; }
+        else if(jobData.status==='Failed'||jobData.status==='failed'){ clearInterval(poll); btn.disabled=false; btn.innerText=`Error: ${jobData.errorMessage||'Gagal generate'}`; }
+      }catch(e){ clearInterval(poll); btn.disabled=false; btn.innerText='Poll error: '+e.message; }
+    },5000);
+  }catch(err){ btn.disabled=false; btn.innerText='Error: '+err.message; }
+}
+document.addEventListener('DOMContentLoaded',()=>{
+  const g=document.getElementById('geminiKey'); if(g) g.value=geminiKeys.join('\n');
+  const v=document.getElementById('vidgenKey'); if(v) v.value=vidgenApiKey;
+  addCharacterSlot(); addCharacterSlot();
+  loadCharacterLibrary();
+});
+
