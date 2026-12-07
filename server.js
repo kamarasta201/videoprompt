@@ -52,23 +52,45 @@ async function callGemini(apiKey, prompt, images=[]) {
     })
   });
   const data = await res.json();
-  if (data.error && String(data.error.message||'').toLowerCase().includes('rate limit')) {
-    throw new Error('RATE_LIMIT: ' + data.error.message);
+  // SEMUA error di-throw, jangan di-return jadi text. Biar frontend bisa pindah key.
+  if (data.error) {
+    const msg = data.error.message || JSON.stringify(data.error);
+    if (msg.toLowerCase().includes('rate limit') || String(data.error.code) === '429') {
+      throw new Error('RATE_LIMIT: ' + msg);
+    }
+    if (msg.includes('API key not valid') || String(data.error.code) === '401' || data.error.status === 'UNAUTHENTICATED') {
+      throw new Error('API key not valid: ' + msg);
+    }
+    throw new Error(msg);
   }
-  return data.candidates?.[0]?.content?.parts?.[0]?.text || JSON.stringify(data);
+  return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
 }
 
 app.post('/api/analyze-frames', async (req, res) => {
   try {
-    const { geminiApiKey, frames } = req.body;
+    const { geminiApiKey, frames, characters } = req.body; // <-- characters-nya diambil di sini, biar gak undefined
     if (!geminiApiKey) return res.status(400).json({ error: 'Gemini API Key wajib' });
-    const prompt = `Analisis frames video ini. Buat 2 scene, tiap scene 3x5 detik.
-Format per scene: Scene 1 (0-15s): [5s 1] Deskripsi + transisi (8-10 kata) ... [5s 2] ... [5s 3] ...
-Jangan buat dialog. Akhiri dengan: No music, no voice-over, no text, no subtitles, no watermark, no logo.
-Gunakan deskripsi visual sinematik, bukan terlalu literal.`;
+    const charList = (characters||[]).map(c=>`${c.name} (${c.remark||c.gender||''})`).join(', ') || 'karakter dari character sheet';
+    const prompt = `Analisis frames video ini. Video ini CUMA referensi gerakan / aksi / kamera / transisi. JANGAN pakai nama / wujud yang ada di video.
+Yang main di SEMUA scene, Scene 1 DAN Scene 2, HANYA karakter dari character sheet ini: ${charList}.
+DILARANG pakai nama yang ada di video kalau nama itu tidak ada di character sheet. Kalau video-nya Kams tapi character sheet-nya Zaku, maka Scene 1 DAN Scene 2 HARUS Zaku, bukan Kams. Jangan bikin Scene 1 Kams, Scene 2 Zaku. Semua Zaku.
+Buat 2 scene, tiap scene 3x5 detik.
+Format per scene: Scene 1 (0-15s): [5s 1] Deskripsi + transisi (8-10 kata) ...
+JANGAN terlalu literal. Pakai visual sinematik + metafora, bukan CCTV. Aksi utamanya tetep sama kayak di video, yang diganti cuma SIAPA yang ngelakuinnya.
+Aturan suara PER KARAKTER, WAJIB dipatuhi, jangan ditukar:
+- Kalau karakter di character sheet adalah manusia / humanoid: BOLEH dialog, max 5 kata, format: says in Indonesian: "..."
+- Kalau karakter di character sheet adalah ULAR (seperti Zaku): DILARANG dialog manusia. DILARANG says in Indonesian. HANYA boleh hiss / desis. Format: [hiss] atau hiss. Contoh: "Zaku melingkar... [hiss]".
+- Kalau karakter di character sheet adalah KUCING: DILARANG dialog manusia. HANYA miaw / purr.
+- Kalau karakter di character sheet adalah HEWAN lain: HANYA suara spesies-nya (oink, guk, dll), DILARANG says in Indonesian.
+Kalau ada 2 karakter, 1 manusia + 1 ular, maka yang manusia BOLEH ngomong, yang ular HANYA hiss, jangan sampai ular-nya ikut ngomong.
+Akhiri tiap scene dengan: No music, no voice-over, no text, no subtitles, no watermark, no logo.`;
     const text = await callGemini(geminiApiKey, prompt, frames || []);
     res.json({ text });
-  } catch(e){ res.status(500).json({ error: e.message }); }
+  } catch(e){ 
+    if (String(e.message).includes('RATE_LIMIT')) return res.status(429).json({ error: e.message });
+    if (String(e.message).includes('API key not valid')) return res.status(401).json({ error: e.message });
+    res.status(500).json({ error: e.message });   
+  }
 });
 
 app.post('/api/make-palette', async (req, res) => {
@@ -83,6 +105,7 @@ Palette harus sesuai mood lagu, bukan default. 5 warna HEX.`;
     res.json(m ? JSON.parse(m[0]) : { palette: ['#FF1D8E','#FF6B1A','#00F0FF','#1B143F','#FFD600'], reason: 'Fallback' });
   } catch(e){ 
     if (String(e.message).includes('RATE_LIMIT')) return res.status(429).json({ error: e.message });
+    if (String(e.message).includes('API key not valid')) return res.status(401).json({ error: e.message });
     res.status(500).json({ error: e.message }); 
 }
 });
@@ -113,7 +136,10 @@ Jangan hardcode nama karakter / jumlah karakter / gender / emosi / palet di temp
       text = parts[0].trim() + line + `\n\n---\n\n` + parts.slice(1).join('').trim();
     }
     res.json({ text, palette: palette||[] });
-  } catch(e){ res.status(500).json({ error: e.message }); }
+  } catch(e){ 
+    if (String(e.message).includes('RATE_LIMIT')) return res.status(429).json({ error: e.message });
+    if (String(e.message).includes('API key not valid')) return res.status(401).json({ error: e.message });
+    res.status(500).json({ error: e.message }); }
 });
 
 // MV per-scene, biar Gemini gak lemot + gak kepotong
@@ -145,6 +171,8 @@ Do not be too literal from lyrics. Dialog max 5 words if humanoid.`;
     res.json({ text, palette: palette||[] });
   } catch(e){ 
     if (String(e.message).includes('RATE_LIMIT')) return res.status(429).json({ error: e.message });
+    if (String(e.message).includes('RATE_LIMIT')) return res.status(429).json({ error: e.message });
+    if (String(e.message).includes('API key not valid')) return res.status(401).json({ error: e.message });
     res.status(500).json({ error: e.message }); 
   }
 });
