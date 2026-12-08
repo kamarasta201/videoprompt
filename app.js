@@ -1325,37 +1325,73 @@ async function saveDramaEpisode(){
   btn.disabled = false; btn.textContent = 'Simpan Episode';
 }
 
-// Prompt Vidgen untuk Drama: pakai ISI text box apa adanya (satu template dari server),
-// lalu sanitasi: @imageN -> Ref N, buang header injeksi ganda, rapikan nomor Ref.
-// JANGAN menempel blok "Image references"/"Voice:"/"Tone:" di atas prompt.
+// Rapikan output prompt drama ke bentuk minimalis: daftar "Ref N: Nama" (Ref 1..N wajah,
+// lalu background), tanpa header/section (Generate ONE..., Camera:, Position:, Tone:, Voice:, Timeline:).
+// Mapping DARI DEKLARASI ("Ref N is Nama" / "Ref N = Nama" / "Ref N: Nama"), bukan kedekatan nama.
 function sanitizeDramaPrompt(prompt, refMap) {
   let out = String(prompt || '');
   if (!out.trim()) return out;
 
-  // 1. Token referensi: seragam pakai "Ref N" (UI OmniFlash 1.2).
   out = out.replace(/@image\s*(\d+)/gi, (m, n) => `Ref ${n}`);
-  // 2. Buang header injeksi ganda yang pernah ditempel di atas prompt.
-  out = out.replace(/^Image references:[^\n]*\n*/i, '');
-  out = out.replace(/^Use Ref \d+ as [^\n]*Keep the exact face[^\n]*\n*/i, '');
-  // 3. Rapikan nomor Ref sesuai urutan referensi nyata (Ref 1..N muka, Ref N+1 background).
-  if (refMap && refMap.length) {
-    const faceNames = refMap.filter(r => r.kind === 'face').map(r => r.name);
-    const bgNames = refMap.filter(r => r.kind === 'background').map(r => r.name);
-    const order = [];
-    for (const n of faceNames) if (!order.includes(n)) order.push(n);
-    for (const n of bgNames) if (!order.includes(n)) order.push(n);
-    const numOf = (n) => order.indexOf(n) + 1;
-    for (const n of order) {
-      const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      out = out.replace(new RegExp(`Ref \\d+(?=[^\\n]{0,80}?${esc})`, 'g'), `Ref ${numOf(n)}`);
-    }
-    // Baris background lama yang masih pakai nomor lain -> nomor background.
-    if (bgNames.length) {
-      out = out.replace(/^Ref \d+ is (the )?(EXACT starting frame|WIDE SHOT|exact background)/gmi,
-        (m, the, tail) => `Ref ${numOf(bgNames[0])} is ${the || ''}${tail}`);
-    }
+  // Buang header/section yang tidak boleh ada di output minimalis.
+  out = out.split('\n')
+    .filter(line => !/^\s*(?:Generate ONE continuous|Camera:|Position\b|Tone:|Voice\b|Staging\b|Timeline:|STRICT RULES|===CLIP|-\s*[^:\n]{1,60}:)/i.test(line))
+    .join('\n');
+  // Dialog: elipsis "..." -> koma (biar tidak looping saat dibacakan).
+  out = out.replace(/(says in Indonesian[^\n"]*")([^"\n]*)(")/gi,
+    (m, a, d, c) => a + d.replace(/\.{2,}|…+/g, ',').replace(/\s*,\s*,+/g, ',').trim() + c);
+  out = out.replace(/\s*\.{3,}\s*/g, ', ').replace(/\s*,\s*,+/g, ',');
+  // Rapikan jarak: satu baris kosong sebelum tiap "Blok N".
+  out = out.replace(/\n*(?=^\s*Blok\s*\d)/gim, '\n\n').replace(/\n{3,}/g, '\n\n').trim();
+
+  if (!refMap || !refMap.length) return out;
+
+  const faceNames = refMap.filter(r => r.kind === 'face').map(r => r.name);
+  const bgNames = refMap.filter(r => r.kind === 'background').map(r => r.name);
+  const order = [];
+  for (const n of faceNames) if (!order.includes(n)) order.push(n);
+  for (const n of bgNames) if (!order.includes(n)) order.push(n);
+  const numOf = (n) => order.indexOf(n) + 1;
+  const known = (list, name) => {
+    const low = String(name).toLowerCase();
+    // Nama terpanjang dulu: "Angkringan 2" jangan ketuker jadi "Angkringan".
+    return list.slice().sort((a, b) => b.length - a.length).find(n => String(n).toLowerCase() === low);
+  };
+
+  const declRe = /^Ref (\d+)\s*(?:is|=|:)\s*([^.\n]+)(?:\.[^\n]*)?$/gim;
+  const numMap = new Map();
+  out = out.replace(declRe, (line, oldNum, rawName) => {
+    const name = String(rawName).replace(/\.$/, '').trim();
+    const hit = known(faceNames, name) || known(bgNames, name);
+    if (!hit) return '';                       // nama tidak dipilih -> tidak ada gambarnya
+    numMap.set(String(oldNum), numOf(hit));
+    return `Ref ${numOf(hit)}: ${hit}`;
+  });
+
+  // Semua token "Ref <lama>" di body ikut nomor baru (hindari tabrakan 1->2 & 2->1).
+  if (numMap.size) {
+    out = out.replace(/\bRef\s+(\d+)\b/g, (m, n) => (numMap.has(n) ? `\u0000${numMap.get(n)}\u0000` : m));
+    out = out.replace(/\u0000(\d+)\u0000/g, 'Ref $1');
   }
-  return out;
+
+  // Baris Ref wajib lengkap, urut nomor, tanpa duplikat.
+  const seen = new Set();
+  const refs = [];
+  for (const line of out.split('\n')) {
+    const t = line.trim();
+    if (!/^Ref\s*\d+\s*:/i.test(t) || seen.has(t)) continue;
+    seen.add(t);
+    refs.push(t);
+  }
+  for (let i = 0; i < order.length; i++) {
+    const name = order[i];
+    if (!refs.some(r => r.replace(/^Ref\s*\d+\s*:\s*/, '') === name)) refs.push(`Ref ${i + 1}: ${name}`);
+  }
+  refs.sort((a, b) => Number(a.match(/\d+/)[0]) - Number(b.match(/\d+/)[0]));
+  const body = out.split('\n')
+    .filter(l => !/^Ref\s*\d+\s*:/i.test(l.trim()))
+    .join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return `${refs.join('\n')}\n\n${body}`.trim();
 }
 
 async function generateDramaVideo(sceneIndex){

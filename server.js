@@ -73,22 +73,7 @@ try {
   db = null;
 }
 
-// ===== Aturan mouth control + template Ref-based: cegah OmniFlash nambah dialog liar =====
-// Semua placeholder diisi dari sinopsis / karakter Library / background Library / text box yang diedit.
-// JANGAN hardcode nama, tempat, atau jumlah karakter di sini.
-const MOUTH_RULE = `MOUTH / DIALOG RULES (wajib, biar tidak ada dialog liar):
-- SATU blok 5 detik = MAKSIMAL SATU dialog. Jangan pernah taruh 2 atau 3 dialog di blok yang sama.
-- SETIAP blok 5 detik WAJIB punya kunci mulut, baik ada dialog maupun tidak.
-- Blok yang ADA dialog: formatnya persis begini (kalimat kontrol bahasa Inggris, dialog tetap bahasa Indonesia):
-[Nama yang bicara] says in Indonesian, ONLY, say ONCE, do NOT repeat: "<dialog dari sinopsis / dari text box, max 5-6 kata>"
-After speaking, [Nama yang bicara] remains silent.
-Only [Nama yang bicara]'s mouth moves. [Nama karakter lain]'s lips closed.
-- Blok yang TIDAK ada dialog (blok diem): tulis TEPAT baris ini, bukan dialog, plus SATU aksi fisik spesifik dari sinopsis/text box (tuang, lap, jalan, minum, angkat gelas, duduk, dll) - bukan cuma blinking:
-No dialogue. Both mouths closed. No extra dialogue.
-- Kalau ada lebih dari 2 karakter, sebut SEMUA karakter lain di kalimat "[nama-nama lain]'s lips closed" (boleh "lips closed" untuk masing-masing).
-- Do NOT invent new dialogue. Only use dialogue from synopsis / from edited text box. No other speech.
-- DILARANG menambah sapaan, basa-basi, atau reaksi yang tidak tertulis di sinopsis. DILARANG juga mengarang topik/objek/menu/lokasi yang tidak ada di sinopsis - kalau sinopsis menyebut suatu hal, boleh dibahas; kalau tidak, jangan ditambah.`;
-
+let lastGeminiTruncated = false;
 async function callGemini(apiKey, prompt, images=[], maxTokens=1200) {
   const parts = [{ text: prompt }];
   // Terima string base64 (lama) atau {data, mimeType, label} (baru).
@@ -121,6 +106,8 @@ async function callGemini(apiKey, prompt, images=[], maxTokens=1200) {
     }
     throw new Error(msg);
   }
+  // Flag: output Gemini kepotong karena batas token (dipakai buat warning di UI).
+  lastGeminiTruncated = data.candidates?.[0]?.finishReason === 'MAX_TOKENS';
   return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
 }
 
@@ -414,11 +401,15 @@ function buildVoiceLockLines(chars) {
   return (chars || [])
     .filter(c => c && c.remark && c.remark.trim())
     .map(c => {
-      const r = c.remark.trim();
-      const hasPrefix = /^voice\s*:/i.test(r);
-      const hasLock = /same voice style every time/i.test(r);
-      const body = hasPrefix ? r : `Voice: ${c.name}, ${r}`;
-      return hasLock ? body : `${body.replace(/\.+$/, '')}. Same voice style every time.`;
+      // Label HARUS nama karakter aktif, bukan archetype/tipenya.
+      let body = c.remark.trim().replace(/^voice\s*:\s*/i, '');
+      const first = body.split(',')[0].trim();
+      if (first && first.toLowerCase() !== String(c.name).toLowerCase()) {
+        // Buang segmen pertama yang berupa archetype ("Anak Kuliahan, Indonesian male, ...").
+        body = body.replace(/^[^,]*,?\s*/, '');
+      }
+      const out = `Voice: ${c.name}, ${body}`.replace(/\.+$/, '').trim();
+      return /same voice style every time/i.test(out) ? out : `${out}. Same voice style every time.`;
     });
 }
 
@@ -689,119 +680,71 @@ app.post('/api/drama/generate', async (req, res) => {
 
     const voiceLines = buildVoiceLockLines(resolvedChars);
     const voiceHeader = voiceLines.join('\n');
-    // Voice lock per karakter (dari remark Library), dipakai di blok "Voice profile:".
-    const voiceLockFor = (name) => {
-      const hit = voiceLines.find(l => l.toLowerCase().includes(String(name).toLowerCase()));
-      const body = (hit || `Voice: ${name}, same voice style every time.`)
-        .replace(/^voice\s*:\s*/i, '')
-        .trim();
-      // Buang nama karakter di awal ("Pak Arya, Indonesian male, ...") biar tidak dobel di "- Pak Arya: ...".
-      const esc = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      return body.replace(new RegExp(`^${esc}\\s*,?\\s*`, 'i'), '').trim() || 'same voice style every time.';
-    };
-
     const nChars = resolvedChars.length;
-    // Ref 1..n = muka karakter, Ref terakhir = background (nomor BEDA, tidak boleh dobel).
+    // Ref 1..n = muka karakter. Ref N+1 = background, HANYA kalau background dipilih.
     const faceRefs = resolvedChars.map((c, i) => ({ ref: i + 1, name: c.name }));
-    const bgRef = nChars + 1;
-    const bgName = resolvedBgs.length
-      ? resolvedBgs.map(b => b.name).join(', ')
-      : '[background dari Library Background yang dipilih]';
-    const refDecls = faceRefs
-      .map(r => `Ref ${r.ref} is ${r.name}. Use Ref ${r.ref} ONLY for ${r.name}'s face.`)
-      .join('\n') + `\nRef ${bgRef} is the WIDE SHOT screenshot of the exact background and exact starting frame (all characters + background visible, NOT a close-up). Use Ref ${bgRef} ONLY for background and starting frame, NEVER for a face.`;
+    const hasBg = resolvedBgs.length > 0;
+    const bgRef = hasBg ? nChars + 1 : null;
+    const bgName = hasBg ? resolvedBgs.map(b => b.name).join(', ') : '';
+    // ===== TEMPLATE MINIMALIS (format yang terbukti jalan di Vidgen) =====
+    // Tanpa header panjang, tanpa Camera/Position/Tone/Voice/Timeline/STRICT RULES.
+    const clipSkeleton = `${faceRefs.map(r => `Ref ${r.ref}: ${r.name}`).join('\n')}${hasBg ? `\nRef ${bgRef}: ${bgName}` : ''}
 
-    // Tidak ada contoh hardcode (sate/makanan/menu/lokasi): semua dari sinopsis + background + karakter.
-    const positionLine = `Position / Seating: <posisi tiap karakter>, isi dari sinopsis / text box. Write "NOT side by side" when they must face each other, and write "NOT ..." for any forbidden position.`;
-    const toneLine = `Tone: <tone/suasana>, isi dari sinopsis / text box editan, natural candid phone video look, soft shadows, natural skin tone, not overexposed, no cinematic bright lighting.`;
-
-    const speaker = '[Nama yang bicara]';
-    const listener = '[Nama yang mendengar]';
-    const dialogBlock = `${speaker} says in Indonesian, ONLY, say ONCE, do NOT repeat: "[dialog dari sinopsis / text box, max 6 kata]"
-After speaking, ${speaker} settles naturally with subtle breathing. Only ${speaker}'s mouth moves during speech. ${listener} listens with natural blinking, lips closed, silent.`;
-    // Blok diem WAJIB aksi berat spesifik dari sinopsis/text box (tuang, lap, jalan, minum, angkat gelas, dll),
-    // bukan cuma blinking — biar AI tidak mengisi sendiri dengan dialog.
-    const silentBlock = 'No dialogue. Both mouths closed. No extra dialogue. Fill this block with ONE specific physical action taken from the synopsis / text box (pouring, wiping, walking, drinking, lifting a glass, sitting down, etc.) - never just blinking or breathing.';
-
-    const blockSkeleton = [
-      '[00:00-00:05] Focus on [nama blok 1]. [aksi fisik spesifik dari sinopsis atau No dialogue].',
-      '[00:05-00:10] Focus shifts smoothly to [nama blok 2]. [reaksi / jeda fisik spesifik].',
-      '[00:10-00:15] [aksi fisik penutup dari sinopsis, atau no dialogue dengan aksi spesifik].'
-    ].join('\n');
-
-    // MASTER TEMPLATE (satu-satunya struktur output). Placeholder diisi dari sinopsis/text box.
-    const clipSkeleton = `Generate ONE continuous 15-second video, continuing naturally from Ref ${bgRef}, no hard cuts, no jump cuts.
-
-Ref ${bgRef} is EXACT background and EXACT starting frame. Keep {scene_objects_and_lighting} consistent with Ref ${bgRef}. Do NOT redesign, do NOT move major objects.
-Camera: Same general framing as Ref ${bgRef} with a very slow, subtle push-in, natural shallow depth of field.
-
-${faceRefs.map(r => `Ref ${r.ref} is ${r.name}. Use Ref ${r.ref} ONLY for ${r.name}'s face.`).join('\n')}
-
-Position: {spatial_position_and_not_rules}.
-Tone: {tone_atmosphere}, natural candid phone video look, soft shadows, natural skin tone, not overexposed, no cinematic bright lighting.
-
-Voice profile:
-${faceRefs.map(r => `- ${r.name}: ${voiceLockFor(r.name)}`).join('\n')}
-
-Timeline:
-0-5 seconds: Focus on {speaker_1}. {action_0_5}.
+Blok 1
+Focus on {speaker_1}. {action_1}.
 {speaker_1} says in Indonesian, ONLY, say ONCE, do NOT repeat: "{dialog_1}"
-After speaking, {speaker_1} stays subtle with natural breathing. Only {speaker_1}'s mouth moves during speech. {listener_1} listens with natural blinking, lips closed, silent.
+After speaking, {speaker_1} settles naturally with subtle breathing. Only {speaker_1}'s mouth moves during speech. {listener_1} listens with natural blinking, lips closed, silent.
 
-5-10 seconds: Focus shifts smoothly to {speaker_2}. {action_5_10}.
+Blok 2
+Focus shifts smoothly to {speaker_2}. {action_2}.
 {speaker_2} says in Indonesian, ONLY, say ONCE, do NOT repeat: "{dialog_2}"
-After speaking, {speaker_2} stays subtle with natural breathing. Only {speaker_2}'s mouth moves during speech. {speaker_1} stays silent with soft blinking, lips closed.
+After speaking, {speaker_2} settles naturally with subtle breathing. Only {speaker_2}'s mouth moves during speech. {listener_2} listens with natural blinking, lips closed, silent.
 
-10-15 seconds: {closing_action_10_15}. Natural blinking and breathing, no extra speech.
-
-STRICT RULES:
+Blok 3
+Focus on {closing_subject}. {closing_action_3}.
+No dialogue. Both mouths closed. No extra dialogue.
 No music of any kind: no background music, no score, no soundtrack, no song, no beat, no instruments, no humming, no ambient music.
 No voice-over, no narrator.
 No text, no subtitles, no captions, no watermark, no logo.
 Only natural {ambient_sound_type} sound, only dialogue above. No other speech.`;
 
+
     const prompt = `Write ${singleClip ? 'exactly ONE prompt' : 'exactly TWO prompts'} for a ${durNum}-second episode. Each prompt is ONE 15-second clip for OmniFlash 1.2. NEVER write more than ${singleClip ? 'one' : 'two'} prompts.
 
-CLIP STRUCTURE (mandatory):
-- 1 Clip = 15 seconds = 3 blocks (5 seconds each).
-- Clip 1 blocks: [00:00-00:05] Blok 1, [00:05-00:10] Blok 2, [00:10-00:15] Blok 3.
-${singleClip ? '- Only ONE clip, so only 3 blocks total.' : '- Clip 2 blocks: [00:00-00:05] Blok 1, [00:05-00:10] Blok 2, [00:10-00:15] Blok 3. Timeline RESTARTS at 00:00 (NOT 00:15-00:30) because Vidgen renders each clip separately.'}
-- Do NOT write "===CLIP 3===", "===CLIP 4===", or any further clip. No per-5-second clips.
-- Inside each clip use block headers only: "[00:00-00:05] Blok 1" etc.
+OUTPUT SHAPE (mandatory, minimal - no extra sections):
+- Start with the Ref list, one per line, format "Ref 1: Name". NO title, NO intro sentence.
+- Then exactly 3 blocks: "Blok 1", "Blok 2", "Blok 3" (no timestamps, no colons after the label).
+- ${singleClip ? 'Only ONE clip, so only 3 blocks total.' : 'Clip 2 also restarts at "Blok 1", "Blok 2", "Blok 3" (NOT Blok 4-6) because Vidgen renders each clip separately.'}
+- NEVER write headers or sections: no "Generate ONE continuous...", no Camera:, no Position:, no Tone:, no Voice:, no Voice profile:, no Staging, no Timeline:, no STRICT RULES:, no "===CLIP n===".
+- Do NOT write "===CLIP 3===" or any further clip.
 
-REF MAPPING (MANDATORY, CONSISTENT):
-- ${nChars} character(s) selected, so faces are Ref 1..Ref ${nChars} and background is Ref ${bgRef}. Face refs and background ref MUST use different numbers.
-- WRONG: Ref 1 = background + Ref 1 = [nama]. RIGHT: Ref 1 = [nama], Ref ${bgRef} = background.
-- ${refDecls}
+REF LIST (mandatory, consistent):
+- ${nChars} character(s) selected, so faces are Ref 1..Ref ${nChars}${hasBg ? ` and background is Ref ${bgRef}. Face refs and background ref MUST use different numbers.` : '. NO background image was provided, so NEVER write a background Ref (no Ref ' + (nChars + 1) + ').'}
+${hasBg ? `- WRONG: Ref 1 = background + Ref 1 = [nama]. RIGHT: Ref 1 = [nama], Ref ${bgRef} = background.
 - Ref ${bgRef} must be a WIDE SHOT showing all characters + background. NEVER a close-up.
 - If the scene moves to a new location, do NOT reuse the old background ref: leave it empty or supply a photo of the new location.
+` : ''}- Exact lines to write: ${faceRefs.map(r => `Ref ${r.ref}: ${r.name}`).join(' / ')}${hasBg ? ` / Ref ${bgRef}: ${bgName}` : ''}
 
-STRUCTURE ORDER (exactly this order in every clip, never duplicate, never reorder):
+EXACT BLOCK SHAPE (copy this structure, fill placeholders from the synopsis / edited text box):
 ${clipSkeleton}
 
-BOTH CLIPS MUST HAVE IDENTICAL STRUCTURE: same Ref mapping, same Background lock, same Voice lock, same Tone, same STRICT RULES, same mouth control. Only block content differs.
+BOTH CLIPS MUST HAVE THE SAME SHAPE: same Ref list, same 3 blocks, same 4 audio/text lines at the end of Blok 3. Only block content differs.
 
-DIALOG & ACTION RULES:
+RULES:
+- Never write "room / street" or any slash pair in the ambient sound line: pick exactly ONE value that matches the scene location (street OR room).
 - 1 clip = max 3 dialogues, max 18 words total. 1 dialogue = 1 person, 1 sentence, max 6 words.
-- NEVER use "..." for pauses. Use commas. For long pauses split the timeline (e.g. 5-7s dialogue, 7-9s PAUSE with no dialogue, 9-12s dialogue).
+- NEVER use "..." for pauses. Use commas. For long pauses split the block content instead.
 - NEVER use talk triggers: talking, chatting, conversation, ngobrol, berdiskusi. Use "[Nama] speaks, [other name] listens".
-- Write dialogue ONLY in the Timeline. Never duplicate dialogue elsewhere.
-- While one character speaks: "Only [Nama]'s mouth moves during speech." Non-speakers get light life-like motion with lips closed.
-- On every speaker change, direct camera focus clearly to the character being shown so voices never swap.
-- ALWAYS write "say ONCE, do NOT repeat, do NOT loop". If dialogue is too short, extend it to 5-6 words or shorten the time range.
+- Dialogue appears ONLY inside the "says in Indonesian" line of Blok 1 and Blok 2. Never duplicate dialogue elsewhere.
+- ALWAYS write "say ONCE, do NOT repeat". If dialogue is too short, extend it to 5-6 words.
 - Dialogue order MUST be chronological. Never write an answer before the offer.
-- Non-verbal action gets its own block, never stacked on another person's dialogue.
 - Do NOT invent new dialogue. Only use dialogue from synopsis / edited text box. Do not paraphrase or cut lines into something that no longer connects.
 - Consistency check: name in visual = name in "says" = name in "Only ...'s mouth moves". Never label the speaker with another character's name.
-- Silent block MUST contain exactly: No dialogue. Both mouths closed. No extra dialogue. It must also contain ONE specific physical action taken from the synopsis / text box (pouring, wiping, walking, drinking, lifting a glass, sitting down, etc.) - never just blinking or breathing, so the model has no room to invent speech.
-- Do NOT invent new dialogue. Only use dialogue from synopsis / text box. No other speech. No extra dialogue.
+- Blok 3 is silent: it MUST contain "No dialogue. Both mouths closed. No extra dialogue." plus ONE specific physical action taken from the synopsis / text box (pouring, wiping, walking, drinking, lifting a glass, sitting down, etc.) - never just blinking or breathing, so the model has no room to invent speech.
 - Never hardcode topics, food, menu, location, or any example: everything (topics, objects, actions) comes from the synopsis + selected characters + selected background. If the synopsis mentions a topic, the characters MAY talk about it; if not, they must not invent it.
-- Avoid over-using the word "LOCK" (it freezes poses). Prefer "Keep [element] consistent with Ref ${bgRef}" and "Do NOT redesign...". Give one small body trigger per block (shoulder shift, slight bow, breath) so the 15 seconds feel alive.
-
-BACKGROUND / POSITION / EFFECTS:
-- With a background ref, keep the main background and layout without redesigning it.
-- Do NOT describe a crowded/warm/cheerful atmosphere - that invites the AI to add its own dialogue.
-- Heavy action (riding a motorbike, walking, removing a helmet) must NOT be combined with long dialogue. Put it in a No dialogue block or before dialogue starts.
+- Avoid over-using the word "LOCK" (it freezes poses). Give one small body trigger per block (shoulder shift, slight bow, breath) so the 15 seconds feel alive.
+- With a background ref, keep the main background and layout without redesigning it. Do NOT describe a crowded/warm/cheerful atmosphere - that invites the AI to add its own dialogue.
+- Heavy action (riding a motorbike, walking, removing a helmet) must NOT be combined with long dialogue. Put it in Blok 3 or before dialogue starts.
 
 Drama: ${dramaTitle || ''} ${dramaDescription ? `(${dramaDescription})` : ''}
 Season ${season || '1'}, Episode ${episodeNumber || '1'}: ${episodeTitle || ''}
@@ -813,25 +756,12 @@ Synopsis: ${synopsis}
 
 ${VOICE_RULE}
 
-${MOUTH_RULE}
-
-${voiceHeader ? `Voice lock metadata (MUST appear identically in ${singleClip ? 'the clip' : 'BOTH clips'}):\n${voiceHeader}\n` : ''}
-HOW TO FILL + OUTPUT RULES:
-- Fill EVERY placeholder from the Synopsis / user-edited prompt text box only. Never hardcode names, places, or character counts.
-- Every block MUST contain a mouth-lock line. No block may skip it.
-- Block WITH dialog MUST use this exact shape:
-${dialogBlock}
-- Block WITHOUT dialog MUST contain exactly: No dialogue. Both mouths closed. No extra dialogue.
-- Do NOT invent new dialogue. Only use dialogue from synopsis / from edited text box.
-- Never write 2 or 3 dialogs in one block.
-- Keep the visual setting, layout and lighting identical to the locked background ref in ALL blocks.
-- Frame for ${ratio} aspect ratio. Consistent color palette across the episode.
-- Output format EXACTLY:
+${voiceHeader ? `Voice lock metadata (use the pitch/speed/energy of each character when writing their action, but NEVER print a "Voice:" line):\n${voiceHeader}\n` : ''}Output format EXACTLY:
 ===CLIP 1===
-(Clip 1: full structure above, Timeline 00:00-00:15)
-${singleClip ? '' : '===CLIP 2===\n(Clip 2: SAME Ref mapping + Background lock + Voice lock + Tone + STRICT RULES, Timeline ALSO 00:00-00:15, only block content differs)'}`;
+(Ref list, then Blok 1, Blok 2, Blok 3)
+${singleClip ? '' : '===CLIP 2===\n(SAME Ref list + SAME 3-block shape, only block content differs)'}`;
 
-    const raw = await callGemini(geminiApiKey, prompt, allImages, 2600);
+    const raw = await callGemini(geminiApiKey, prompt, allImages, 4200);
     // Buang header CLIP 3..6 dan judul clip berlebih kalau model masih nakal.
     const cleaned = raw
       .replace(/===CLIP\s*[3-9]\s*===/gi, '\n')
@@ -850,75 +780,149 @@ ${singleClip ? '' : '===CLIP 2===\n(Clip 2: SAME Ref mapping + Background lock +
       clip2 = (parts.slice(1).join('') || '').trim();
     }
 
-    // Normalisasi timeline: tiap Clip selalu 00:00-00:15 (Vidgen render per clip).
-    const normalizeClipTimeline = (txt) => {
-      if (!txt) return '';
-      let out = txt.replace(/\[(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\]/g, (m, h1, m1, h2, m2) => {
-        let s1 = parseInt(h1, 10) * 60 + parseInt(m1, 10);
-        let s2 = parseInt(h2, 10) * 60 + parseInt(m2, 10);
-        // Wrap offset episode (mis. 15-30) kembali ke 0-15.
-        const wrapped = ((n) => ((n % 15) + 15) % 15);
-        s1 = wrapped(s1); s2 = wrapped(s2);
-        if (s2 <= s1) s2 = s1 + 5;
-        const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
-        return `[${fmt(s1)}-${fmt(s2)}]`;
-      });
-      return out;
+    // ===== Normalisasi label blok: semua varian -> "Blok N" (tanpa timestamp) =====
+    const BLOCK_LABELS = ['Blok 1', 'Blok 2', 'Blok 3'];
+    const LABEL_RE = /^\s*(?:\[\s*\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}\s*\]|(?:blok|block|scene)\s*\d\s*:?|(?:\d{1,2}\s*-\s*\d{1,2})\s*(?:(?:seconds|second|detik|secs?|s)\b|:))\s*:?\s*/i;
+    const labelIndex = (lab) => {
+      const low = lab.toLowerCase();
+      const blok = low.match(/(?:blok|block|scene)\s*(\d)/);
+      if (blok) return Number(blok[1]) - 1;
+      const secs = low.match(/(\d{1,2})\s*-\s*(\d{1,2})/);
+      if (secs) return Math.max(0, Math.min(2, Math.round(parseInt(secs[1], 10) / 5)));
+      return -1; // bracket [mm:ss-mm:ss] -> pakai urutan kemunculan
     };
-    clip1 = normalizeClipTimeline(clip1);
-    clip2 = normalizeClipTimeline(clip2);
+    const normalizeClipLabels = (txt) => {
+      if (!txt) return '';
+      let seen = 0;
+      return txt.split('\n').map(line => {
+        let idx = -1, rest = line;
+        for (let guard = 0; guard < 4; guard++) {
+          const m = rest.match(LABEL_RE);
+          if (!m) break;
+          const got = labelIndex(m[0]);
+          idx = got >= 0 ? got : Math.min(seen, 2);
+          if (got < 0) seen += 1;
+          rest = rest.slice(m[0].length);
+        }
+        if (idx < 0) return line;
+        const body = rest.trim();
+        return body ? `${BLOCK_LABELS[Math.min(idx, 2)]}\n${body}` : BLOCK_LABELS[Math.min(idx, 2)];
+      }).join('\n');
+    };
+    clip1 = normalizeClipLabels(clip1);
+    clip2 = normalizeClipLabels(clip2);
 
-    // ===== Sanitizer final: satu template, tanpa placeholder, tanpa halu/loop =====
-    const TONE_FALLBACK = 'Warm, slightly dim indoor lighting';
+    // ===== Sanitizer final: satu bentuk output minimalis =====
+    const audioLines = (ambient) => [
+      'No music of any kind: no background music, no score, no soundtrack, no song, no beat, no instruments, no humming, no ambient music.',
+      'No voice-over, no narrator.',
+      'No text, no subtitles, no captions, no watermark, no logo.',
+      `Only natural ${ambient} sound, only dialogue above. No other speech.`
+    ];
     const sanitizeFinal = (txt) => {
       if (!txt) return '';
-      let out = txt;
+      let out = String(txt);
 
-      // (2) Token referensi seragam: @imageN -> Ref N.
+      // (1) Buang header/section yang tidak boleh ada di output minimalis.
+      out = out.split('\n')
+        .filter(line => !/^\s*(?:Generate ONE continuous|Camera:|Position\b|Tone:|Voice\b|Staging\b|Timeline:|STRICT RULES|===CLIP|-\s*[^:\n]{1,60}:)/i.test(line))
+        .join('\n');
+
+      // (2) Token referensi: @imageN -> Ref N, deklarasi -> "Ref N: Nama".
       out = out.replace(/@image\s*(\d+)/gi, (m, n) => `Ref ${n}`);
+      const faceNumByName = new Map(faceRefs.map(r => [String(r.name).toLowerCase(), String(r.ref)]));
+      const nameByLower = new Map([...faceRefs.map(r => [String(r.name).toLowerCase(), r.name]), ...(hasBg ? [[String(bgName).toLowerCase(), bgName]] : [])]);
+      const bgRe = /^(the\s+)?(exact\s+)?(background|wide shot)\b/i;
+      const numMap = new Map();
+      out = out.split('\n').map(line => {
+        const m = line.trim().match(/^Ref\s*(\d+)\s*(?:is|=|:)\s*(.+)$/i);
+        if (!m) return line;
+        const oldNum = m[1];
+        const rawName = m[2].split(/\.\s|\.$|,|;|\bUse Ref\b/i)[0].trim();
+        if (bgRe.test(rawName) || /background/i.test(rawName)) {
+          if (!hasBg) return null;
+          numMap.set(oldNum, String(bgRef));
+          return `Ref ${bgRef}: ${bgName}`;
+        }
+        const hit = nameByLower.get(rawName.toLowerCase());
+        if (!hit) return null; // nama tidak dipilih -> tidak ada gambar referensinya
+        const n = faceNumByName.get(hit.toLowerCase()) || (hasBg ? String(bgRef) : null);
+        if (!n) return null;
+        numMap.set(oldNum, n);
+        return `Ref ${n}: ${hit}`;
+      }).filter(l => l !== null).join('\n');
 
-      // (1) Buang header injeksi ganda (manifest/prefix) kalau masih ikut ke output.
-      out = out.replace(/^Image references:[^\n]*\n*/i, '');
-      out = out.replace(/^Use Ref \d+ as [^\n]*Keep the exact face[^\n]*\n*/i, '');
-      // Voice:/Tone: yang nempel di atas header utama -> buang (nanti muncul sekali di posisinya).
-      const headIdxRaw = out.indexOf('Generate ONE continuous');
-      if (headIdxRaw > 0) {
-        const top = out.slice(0, headIdxRaw)
-          .split('\n')
-          .filter(l => !/^\s*(Voice|Tone|Voice lock|Voice profile|Image references|Use Ref)\b/i.test(l));
-        out = top.filter(l => l.trim()).join('\n') + (top.some(l => l.trim()) ? '\n' : '') + out.slice(headIdxRaw);
+      // Nomor Ref di body ikut nomor baru (placeholder dulu, hindari tabrakan 1->2 & 2->1).
+      if (numMap.size) {
+        out = out.replace(/\bRef\s+(\d+)\b/g, (m, n) => (numMap.has(n) ? `\u0000${numMap.get(n)}\u0000` : m));
+        out = out.replace(/\u0000(\d+)\u0000/g, 'Ref $1');
       }
-      // Pastikan header utama jadi baris pertama.
-      const headIdx = out.indexOf('Generate ONE continuous');
-      if (headIdx > 0) out = out.slice(headIdx);
 
-      // (3) Placeholder kurung siku -> fallback / buang. Cek dulu sebelum bracket dibersihkan.
-      out = out.replace(new RegExp('^Tone:.*$', 'gm'), (line) => {
-        // Baris Tone yang masih placeholder ([...] atau {...}) -> fallback default.
-        if (/[[{][^\]}]*[\]}]/.test(line)) return `Tone: ${TONE_FALLBACK}, natural candid phone video look, soft shadows, natural skin tone, not overexposed, no cinematic bright lighting.`;
-        return line;
-      });
-      out = out.replace(/\{[^{}\n]*\}/g, ''); // sisa kurung kurawal template
-      // Sisa placeholder lain (mis. [aksi], [nama A]) dibuang, bukan ditinggal.
-      out = out.replace(/\[[^\]\n]{0,80}\]/g, '');
-      // Bersihkan kurung siku yatim hasil pembersihan (mis. "Position: .").
-      out = out.replace(/[\[\]{}]/g, '');
-      out = out.replace(/^(Position|Tone|Camera):\s*[.,]\s*$/gim, '');
+      // Ref list wajib lengkap + tanpa duplikat, urut nomor.
+      const required = [...faceRefs.map(r => `Ref ${r.ref}: ${r.name}`), ...(hasBg ? [`Ref ${bgRef}: ${bgName}`] : [])];
+      const seenRef = new Set();
+      const refs = [];
+      for (const line of out.split('\n')) {
+        const t = line.trim();
+        if (!/^Ref\s*\d+\s*:/i.test(t)) continue;
+        if (seenRef.has(t)) continue;
+        seenRef.add(t);
+        refs.push(t);
+      }
+      for (const line of required) if (!seenRef.has(line)) refs.push(line);
+      refs.sort((a, b) => Number(a.match(/\d+/)[0]) - Number(b.match(/\d+/)[0]));
 
-      // (4) Elipsis di dialog -> koma; kata pemicu obrolan -> speaks/listens.
+      // (3) Placeholder kurung siku/kurawal dibuang.
+      out = out.replace(/\{[^{}\n]*\}/g, '').replace(/\[[^\]\n]{0,80}\]/g, '').replace(/[\[\]{}]/g, '');
+
+      // (4) Dialog: elipsis -> koma; kata pemicu obrolan -> speaks/listens.
       out = out.replace(/(says in Indonesian[^\n"]*")([^"\n]*)(")/gi,
         (m, a, d, c) => a + d.replace(/\.{2,}|…+/g, ',').replace(/\s*,\s*,+/g, ',').trim() + c);
       out = out.replace(/\b(talking|chatting|ngobrol|berdiskusi)\b/gi, 'speaks');
       out = out.replace(/\bconversation\b/gi, 'speech');
-      out = out.replace(/\s*\.{3,}\s*/g, ', ');
-      out = out.replace(/\s*,\s*,+/g, ',');
-
-      // (3/sisa) Rapi-rapikan spasi.
+      out = out.replace(/\s*\.{3,}\s*/g, ', ').replace(/\s*,\s*,+/g, ',');
       out = out.replace(/[ \t]{2,}/g, ' ').replace(/ +([,.;:])/g, '$1');
-      out = out.replace(/\n{3,}/g, '\n\n').trim();
-      return out;
-    };
 
+      // (5) Buang baris ekor yang terpotong (mis. "... No other speech. Both").
+      const rawLines = out.split('\n');
+      while (rawLines.length && !rawLines[rawLines.length - 1].trim()) rawLines.pop();
+      const tailLine = (rawLines[rawLines.length - 1] || '').trim();
+      if (tailLine && !/[.!?"”')]$/.test(tailLine)) rawLines.pop();
+      out = rawLines.join('\n');
+
+      // (6) Susun ulang: Blok 1/2/3 bersih, Blok 3 diem, lalu 4 baris rules SEKALI.
+      const ambient = /street|jalan|road|outdoor|sidewalk|terminal|pasar|alun|trotoar/i.test(`${out} ${bgName}`) ? 'street' : 'room';
+      const RULE_RE = /^(No music of any kind|No voice-over|No narrator|No text,|Only natural .{0,40}sound)/i;
+      const blocks = [];
+      let cur = null;
+      for (const line of out.split('\n')) {
+        const t = line.trim();
+        if (/^Blok\s*[123]$/i.test(t)) {
+          cur = { label: `Blok ${t.match(/\d/)[0]}`, lines: [] };
+          blocks.push(cur);
+          continue;
+        }
+        if (!cur) continue;                                            // teks sebelum Blok 1 dibuang
+        if (!t || RULE_RE.test(t) || /^Ref\s*\d+\s*:/i.test(t)) continue;
+        cur.lines.push(t);
+      }
+      if (!blocks.length) return '';
+      const lastBlock = blocks[blocks.length - 1];
+      if (!lastBlock.lines.some(l => /^No dialogue\.?\s*Both mouths closed/i.test(l))) {
+        lastBlock.lines.push('No dialogue. Both mouths closed. No extra dialogue.');
+      }
+      const seenLines = new Set();
+      const body = blocks.map(b => {
+        const lines = b.lines.filter(l => {
+          const k = l.toLowerCase();
+          if (k.length >= 15 && seenLines.has(k)) return false;   // dedupe lintas blok juga
+          if (k.length >= 15) seenLines.add(k);
+          return true;
+        });
+        return `${b.label}\n${lines.join('\n')}`;
+      }).join('\n\n');
+      return `${refs.join('\n')}\n\n${body}\n${audioLines(ambient).join('\n')}`;
+    };
     clip1 = sanitizeFinal(clip1);
     clip2 = singleClip ? '' : sanitizeFinal(clip2);
 
@@ -932,26 +936,13 @@ ${singleClip ? '' : '===CLIP 2===\n(Clip 2: SAME Ref mapping + Background lock +
       return warn;
     };
     const warnings = [...dialogWarnings(clip1), ...dialogWarnings(clip2)];
-
-    // JANGAN prepend Voice/Ref/Tone: clip dari Gemini sudah memuat semuanya (clipSkeleton).
-    // Menempel lagi = header dobel. Cukup pastikan footer STRICT RULES lengkap kalau model memotong.
-    const ensureFooter = (txt) => {
-      if (!txt) return '';
-      // Baris wajib STRICT RULES (4 baris). Tempel hanya yang belum ada, biar tidak dobel.
-      const footer = [
-        ['no music of any kind', 'No music of any kind: no background music, no score, no soundtrack, no song, no beat, no instruments, no humming, no ambient music.'],
-        ['no voice-over', 'No voice-over, no narrator.'],
-        ['no watermark', 'No text, no subtitles, no captions, no watermark, no logo.'],
-        ['only natural', 'Only natural room / street sound, only dialogue above. No other speech.']
-      ];
-      const low = txt.toLowerCase();
-      const need = footer.filter(([probe]) => !low.includes(probe)).map(([, line]) => line);
-      return need.length ? `${txt}\n${need.join('\n')}` : txt;
-    };
+    if (lastGeminiTruncated) {
+      warnings.push('Output Gemini terpotong (MAX_TOKENS). Tekan Generate sekali lagi, atau pendekkan sinopsis.');
+    }
 
     res.json({
-      prompt_clip1: ensureFooter(clip1),
-      prompt_clip2: singleClip ? '' : ensureFooter(clip2),
+      prompt_clip1: clip1,
+      prompt_clip2: singleClip ? '' : clip2,
       warnings,
       voiceLock: voiceHeader,
       aspectRatio: ratio,
