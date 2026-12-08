@@ -227,10 +227,13 @@ async function loadCharacterLibrary(){
           const thumb = (c.thumbnail && c.thumbnail.length < 30000) ? c.thumbnail : '';
           item.innerHTML = `${thumb ? `<img src="data:image/jpeg;base64,${thumb}" alt="${escHtml(c.name)}">` : `<div class="no-thumb">No thumb</div>`}`
             + `<button type="button" class="mv-chip-x" title="Hapus karakter" aria-label="Hapus ${escHtml(c.name)}">&times;</button>`
+            + `<button type="button" class="mv-chip-re" title="Upload ulang aset ke Vidgen" aria-label="Upload ulang aset ${escHtml(c.name)}">&#8635;</button>`
             + `<div class="mv-char-name">${escHtml(c.name)}</div>`
             + `<div class="mv-char-state" style="color:${isSelected ? '#16a34a' : '#999'}">${isSelected ? 'Terpilih' : 'Klik untuk pilih'}</div>`;
           const x = item.querySelector('.mv-chip-x');
           if (x) x.onclick = (e) => { e.stopPropagation(); deleteCharacterFromLibrary(c.id, c.name); };
+          const re = item.querySelector('.mv-chip-re');
+          if (re) re.onclick = (e) => { e.stopPropagation(); reuploadCharacterAsset(c.id, c.name); };
           item.onclick = (e) => { pickFromLibrary(e.currentTarget, c.id); };
           box.appendChild(item);
         });
@@ -271,6 +274,69 @@ async function deleteCharacterFromLibrary(id, name){
     if (typeof unpickDramaChar === 'function') unpickDramaChar(id);
     await loadCharacterLibrary();
   } catch(e){ alert('Gagal hapus karakter: ' + e.message); }
+}
+
+// Upload ulang aset karakter ke Vidgen (manual). Dipakai saat assetId lama tidak dikenal
+// akun/key Vidgen yang sekarang. Generate TIDAK memanggil ini otomatis.
+async function reuploadCharacterAsset(id, name){
+  const apiKey = vidgenApiKey || localStorage.getItem('vidgenApiKey') || document.getElementById('vidgenKey')?.value;
+  if (!apiKey) return alert('Isi Vidgen API Key dulu');
+  if (!confirm(`Upload ulang aset ${name} ke Vidgen?`)) return;
+  try {
+    const det = await (await fetch(`/api/characters/${encodeURIComponent(id)}`)).json();
+    const b64 = det?.character?.base64;
+    if (!b64) throw new Error('Karakter belum punya gambar character sheet.');
+    const upRes = await fetch('/api/vidgen/upload', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ vidgenApiKey: apiKey, file: { base64: b64 } })
+    });
+    const upData = await upRes.json();
+    if (!upData.asset && !upData.id) throw new Error(upData.error || 'Upload gagal');
+    const assetId = (upData.asset && upData.asset.id) || upData.id;
+    const assetUrl = (upData.asset && (upData.asset.file_url || upData.asset.url)) || upData.file_url || upData.url;
+    // Simpan ke baris yang sama (server pertahankan base64/thumbnail lama).
+    const saved = await (await fetch('/api/characters', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, assetId, assetUrl })
+    })).json();
+    if (saved.error) throw new Error(saved.error);
+    // Sinkronkan ke pilihan aktif di tab Buat Drama.
+    dramaSelectedChars.forEach(c => {
+      if (String(c.id) === String(id) || String(c.name) === String(name)) { c.assetId = assetId; c.assetUrl = assetUrl; }
+    });
+    renderDramaSelectedChars();
+    await loadCharacterLibrary();
+  } catch(e){ alert('Gagal upload ulang aset: ' + e.message); }
+}
+
+// Upload ulang aset background ke Vidgen (manual), alur sama dengan karakter.
+async function reuploadBackgroundAsset(id, name){
+  const apiKey = vidgenApiKey || localStorage.getItem('vidgenApiKey') || document.getElementById('vidgenKey')?.value;
+  if (!apiKey) return alert('Isi Vidgen API Key dulu');
+  if (!confirm(`Upload ulang aset background ${name} ke Vidgen?`)) return;
+  try {
+    const det = await (await fetch(`/api/backgrounds/${encodeURIComponent(id)}`)).json();
+    const b64 = det?.background?.base64;
+    if (!b64) throw new Error('Background belum punya gambar.');
+    const upRes = await fetch('/api/vidgen/upload', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ vidgenApiKey: apiKey, file: { base64: b64 } })
+    });
+    const upData = await upRes.json();
+    if (!upData.asset && !upData.id) throw new Error(upData.error || 'Upload gagal');
+    const assetId = (upData.asset && upData.asset.id) || upData.id;
+    const assetUrl = (upData.asset && (upData.asset.file_url || upData.asset.url)) || upData.file_url || upData.url;
+    const saved = await (await fetch('/api/backgrounds', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, assetId, assetUrl })
+    })).json();
+    if (saved.error) throw new Error(saved.error);
+    dramaSelectedBackgrounds.forEach(b => {
+      if (String(b.id) === String(id) || String(b.name) === String(name)) { b.assetId = assetId; b.assetUrl = assetUrl; }
+    });
+    renderDramaSelectedBgs();
+    await loadBackgroundLibrary();
+  } catch(e){ alert('Gagal upload ulang aset background: ' + e.message); }
 }
 
 async function pickFromLibrary(elOrIdx, id){
@@ -740,6 +806,7 @@ async function loadDramaEpisodes(dramaId, season, selectEpVal){
   const sel = document.getElementById('dramaEpisodeSelect');
   if (!sel) return;
   sel.innerHTML = '<option value="">-- Episode Baru --</option>';
+  currentDramaEpisodeId = '';
   if (!dramaId || !season) return;
   const r = await fetch(`/api/dramas/${encodeURIComponent(dramaId)}/episodes?season=${encodeURIComponent(season)}`);
   const d = await r.json();
@@ -755,6 +822,8 @@ async function loadDramaEpisodes(dramaId, season, selectEpVal){
     const match = eps.find(ep => ep.id === selectEpVal || ep.episode_number === selectEpVal);
     if (match) {
       sel.value = match.id;
+      // Sinkronkan state: save berikutnya = UPDATE episode ini (kirim id eksplisit).
+      currentDramaEpisodeId = match.id;
     } else {
       const o = document.createElement('option');
       o.value = `new:${selectEpVal}`;
@@ -762,6 +831,7 @@ async function loadDramaEpisodes(dramaId, season, selectEpVal){
       o.textContent = `Ep ${selectEpVal} (Baru)`;
       sel.appendChild(o);
       sel.value = o.value;
+      currentDramaEpisodeId = '';
     }
   }
 }
@@ -852,6 +922,7 @@ function renderDramaCharacterLibrary(){
     const thumb = (c.thumbnail && c.thumbnail.length < 30000) ? c.thumbnail : '';
     chip.innerHTML = `${thumb ? `<img src="data:image/jpeg;base64,${thumb}" alt="${escHtml(c.name)}">` : `<div class="no-thumb">No thumb</div>`}`
       + `<button type="button" class="drama-chip-x" title="Hapus karakter" aria-label="Hapus ${escHtml(c.name)}">&times;</button>`
+      + `<button type="button" class="drama-chip-re" title="Upload ulang aset ke Vidgen" aria-label="Upload ulang aset ${escHtml(c.name)}">&#8635;</button>`
       + `<div style="font-size:12px;font-weight:600">${escHtml(c.name)}</div>`
       + `<div style="font-size:10.5px;color:var(--dim)">${escHtml(c.type || 'Bebas')}</div>`
       + `<div style="font-size:10px;color:${isSel ? '#16a34a' : '#777'}">${isSel ? 'Terpilih' : (c.assetId ? 'assetId OK' : 'Belum upload')}</div>`
@@ -859,6 +930,8 @@ function renderDramaCharacterLibrary(){
     // Klik X = hapus (DB) / hapus slot placeholder. Klik Batal Pilih = unpick saja.
     const x = chip.querySelector('.drama-chip-x');
     if (x) x.onclick = (e) => { e.stopPropagation(); deleteDramaCharEntry(c.id, c.name); };
+    const re = chip.querySelector('.drama-chip-re');
+    if (re) re.onclick = (e) => { e.stopPropagation(); reuploadCharacterAsset(c.id, c.name); };
     const unpick = chip.querySelector('.drama-chip-unpick');
     if (unpick) unpick.onclick = (e) => { e.stopPropagation(); unpickDramaChar(c.id); };
     chip.onclick = () => toggleDramaChar(c);
@@ -1032,11 +1105,14 @@ function renderDramaBgLibrary(){
     const thumb = (b.thumbnail && b.thumbnail.length < 30000) ? b.thumbnail : '';
     chip.innerHTML = `${thumb ? `<img src="data:image/jpeg;base64,${thumb}" alt="${escHtml(b.name)}">` : `<div class="no-thumb">No thumb</div>`}`
       + `<button type="button" class="drama-chip-x" title="Hapus background" aria-label="Hapus ${escHtml(b.name)}">&times;</button>`
+      + `<button type="button" class="drama-chip-re" title="Upload ulang aset ke Vidgen" aria-label="Upload ulang aset ${escHtml(b.name)}">&#8635;</button>`
       + `<div style="font-size:12px;font-weight:600">${escHtml(b.name)}</div>`
       + `<div style="font-size:10px;color:${isSel ? '#16a34a' : '#777'}">${isSel ? 'Terpilih' : (b.assetId ? 'assetId OK' : 'Belum upload')}</div>`
       + (isSel ? `<button type="button" class="drama-chip-unpick">Batal Pilih</button>` : '');
     const x = chip.querySelector('.drama-chip-x');
     if (x) x.onclick = (e) => { e.stopPropagation(); deleteDramaBackground(b.id, b.name); };
+    const re = chip.querySelector('.drama-chip-re');
+    if (re) re.onclick = (e) => { e.stopPropagation(); reuploadBackgroundAsset(b.id, b.name); };
     const unpick = chip.querySelector('.drama-chip-unpick');
     if (unpick) unpick.onclick = (e) => { e.stopPropagation(); unpickDramaBg(b.id); };
     chip.onclick = () => toggleDramaBg(b);
@@ -1125,11 +1201,21 @@ async function saveNewBackground(){
   }
 }
 
+// Nomor episode berikutnya = max(data-epnum yang ada) + 1. JANGAN fallback ke '1',
+// karena itu bikin episode baru menimpa Episode 1 (server upsert by key).
+function nextDramaEpisodeNumber(){
+  const sel = document.getElementById('dramaEpisodeSelect');
+  const nums = Array.from((sel && sel.options) || [])
+    .map(o => parseInt(o.getAttribute('data-epnum') || '', 10))
+    .filter(n => Number.isFinite(n));
+  return String(nums.length ? Math.max(...nums) + 1 : 1);
+}
+
 function currentDramaEpisodeNumber(){
   const sel = document.getElementById('dramaEpisodeSelect');
   const opt = sel && sel.selectedOptions && sel.selectedOptions[0];
   const fromOpt = opt ? (opt.getAttribute('data-epnum') || '') : '';
-  return fromOpt || '1';
+  return fromOpt || nextDramaEpisodeNumber();
 }
 
 async function generateDramaPrompt(){
@@ -1234,7 +1320,7 @@ async function saveDramaEpisode(){
     await loadDramaSeasons(drama_id, season);
     await loadDramaEpisodes(drama_id, season, d.episode.id);
     const st = document.getElementById('dramaSaveStatus');
-    if (st) st.textContent = `Tersimpan: Season ${season} Ep ${episode_number}`;
+    if (st) st.textContent = `Tersimpan: Season ${d.episode.season} Ep ${d.episode.episode_number}`;
   } catch(e){ alert('Gagal simpan episode: ' + e.message); }
   btn.disabled = false; btn.textContent = 'Simpan Episode';
 }

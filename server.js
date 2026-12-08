@@ -619,6 +619,15 @@ app.post('/api/episodes', (req, res) => {
       ? db.prepare('SELECT id FROM episodes WHERE drama_id = ? AND season = ? AND episode_number = ?').get(drama_id, seasonStr, epNumStr)
       : null;
 
+    // Jangan menimpa episode lain tanpa izin eksplisit. Frontend selalu kirim `id`
+    // saat episode dibuka, jadi alur "simpan ulang" tetap UPDATE lewat byId.
+    if (!byId && byKey && req.body.allow_overwrite !== true) {
+      return res.status(409).json({
+        error: `Episode ${epNumStr} Season ${seasonStr} sudah ada. Buka episode itu untuk mengubah, atau pakai nomor lain.`,
+        existingId: byKey.id
+      });
+    }
+
     if (byId || byKey) {
       epId = (byId || byKey).id;
       db.prepare(`
