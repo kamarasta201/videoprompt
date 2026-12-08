@@ -137,6 +137,7 @@ button:disabled{opacity:.45;cursor:progress}
   grid-column:1/-1;grid-row:1;
   display:flex;flex-wrap:wrap;gap:10px;align-content:flex-start;
   padding:14px !important;margin:0 0 16px !important;min-height:96px;
+  max-height:280px;overflow-y:auto;
   background:var(--panel);border:1px solid var(--rule);border-radius:14px;
 }
 .char-slot:first-child>.char-library-list:empty::after{
@@ -238,6 +239,84 @@ button:disabled{opacity:.45;cursor:progress}
 .run-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 @media(max-width:560px){.run-row{grid-template-columns:1fr}.scene-grid{grid-template-columns:1fr}}
 
+/* ---------- tabs + drama ---------- */
+.tabs{display:flex;flex-wrap:wrap;gap:10px;padding:18px 0 0}
+.tab-btn{
+  padding:9px 18px;border:1px solid var(--rule);border-radius:9px;
+  background:var(--panel);color:var(--dim);font-weight:600;
+}
+.tab-btn:hover:not(:disabled){background:var(--panel);color:var(--ink);border-color:var(--ink)}
+.tab-btn.active{background:var(--ink);color:var(--panel);border-color:var(--ink)}
+.drama-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px}
+.drama-select-row{display:flex;gap:8px;align-items:center}
+.drama-select-row select{flex:1;min-width:0}
+.drama-inline-box{
+  margin-top:12px;padding:14px;border:1px dashed var(--rule);
+  border-radius:11px;background:#fff;display:none;
+}
+.drama-inline-box.open{display:block}
+.drama-lib-grid{
+  display:flex;flex-wrap:wrap;gap:10px;padding:14px;
+  background:var(--panel);border:1px solid var(--rule);border-radius:14px;
+  max-height:300px;overflow-y:auto;
+}
+.drama-lib-search{width:100%;margin:0 0 10px;padding:8px 10px}
+.drama-char-chip{
+  cursor:pointer;border:2px solid var(--rule);border-radius:10px;
+  padding:6px;width:104px;text-align:center;background:#fff;position:relative;
+}
+.drama-chip-x{
+  position:absolute;top:2px;right:2px;width:18px;height:18px;line-height:1;
+  border-radius:50%;border:1px solid var(--rule);background:#fff;color:#c25b3a;
+  font-size:13px;cursor:pointer;padding:0;display:flex;align-items:center;justify-content:center;
+}
+.drama-chip-x:hover{background:#c25b3a;color:#fff;border-color:#c25b3a}
+.drama-chip-unpick{
+  margin-top:4px;width:100%;font-size:10px;padding:3px 0;cursor:pointer;
+  border:1px solid #16a34a;background:#fff;color:#16a34a;border-radius:5px;
+}
+.drama-chip-unpick:hover{background:#16a34a;color:#fff}
+.drama-char-chip.selected{border-color:#16a34a;background:#f0fdf4}
+/* kartu Library di tab Upload Video: gaya sama dengan chip Drama + tombol X */
+.mv-char-item{
+  cursor:pointer;border:2px solid #ddd;border-radius:8px;padding:4px;text-align:center;
+  width:84px;background:#fff;position:relative;
+}
+.mv-char-item.selected{border-color:#22c55e}
+.mv-char-item img,.mv-char-item .no-thumb{
+  width:72px;height:72px;object-fit:cover;border-radius:6px;display:block;margin:0 auto 4px;
+}
+.mv-char-item .no-thumb{
+  background:#eee;display:flex;align-items:center;justify-content:center;font-size:10px;color:#666;
+}
+.mv-char-name{
+  font-size:11px;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:72px;
+  margin:0 auto;
+}
+.mv-char-state{font-size:10px}
+.mv-chip-x{
+  position:absolute;top:1px;right:1px;width:18px;height:18px;line-height:1;
+  border-radius:50%;border:1px solid var(--rule);background:#fff;color:#c25b3a;
+  font-size:13px;cursor:pointer;padding:0;display:flex;align-items:center;justify-content:center;
+}
+.mv-chip-x:hover{background:#c25b3a;color:#fff;border-color:#c25b3a}
+.drama-char-chip img,.drama-char-chip .no-thumb{
+  width:72px;height:72px;object-fit:cover;border-radius:6px;margin:0 auto 4px;display:block;
+}
+.drama-char-chip .no-thumb{
+  background:#eee;display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--dim);
+}
+.drama-selected-list{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}
+.drama-selected-card{
+  background:var(--panel);border:1px solid var(--rule);border-radius:12px;padding:14px;
+}
+.drama-selected-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}
+.drama-voice-box{
+  margin-top:14px;padding:12px 14px;border-radius:10px;
+  background:#fff;border:1px solid var(--rule);font-family:var(--mono);font-size:12px;white-space:pre-wrap;
+}
+@media(max-width:900px){.drama-row,.drama-selected-list{grid-template-columns:1fr}}
+
 @media(prefers-reduced-motion:reduce){
   *{transition:none !important;animation:none !important}
 }
@@ -255,6 +334,11 @@ button:disabled{opacity:.45;cursor:progress}
       <span><b>Model Vidgen</b>gemini-omni-1.2-unlimited</span>
     </p>
   </header>
+
+  <nav class="tabs" aria-label="Mode">
+    <button type="button" class="tab-btn active" data-tab="mv" onclick="switchTab('mv')">Upload Video + Buat MV</button>
+    <button type="button" class="tab-btn" data-tab="drama" onclick="switchTab('drama')">Buat Drama</button>
+  </nav>
 
   <!-- ============ KEYS ============ -->
   <section class="band">
@@ -277,6 +361,7 @@ button:disabled{opacity:.45;cursor:progress}
     </div>
   </section>
 
+  <div id="tab-mv">
   <!-- ============ KARAKTER ============ -->
   <section class="band">
     <div class="band-head">
@@ -288,6 +373,7 @@ button:disabled{opacity:.45;cursor:progress}
         <h3>Library</h3>
         <p>Karakter tersimpan di SQLite. Klik satu untuk memakainya di slot.</p>
         <span class="count" id="libCount">Library: memuat…</span>
+        <input type="text" id="charLibSearch" placeholder="Cari nama karakter…" oninput="loadCharacterLibrary()" style="width:100%;margin-top:8px;padding:8px 10px">
       </div>
       <div>
         <h3>Karakter terpilih</h3>
@@ -394,6 +480,222 @@ button:disabled{opacity:.45;cursor:progress}
       </div>
     </div>
   </section>
+  </div><!-- /#tab-mv -->
+
+  <!-- ============ TAB BUAT DRAMA ============ -->
+  <div id="tab-drama" style="display:none">
+
+    <section class="band">
+      <div class="band-head">
+        <span class="marker">01</span>
+        <h2>Drama &amp; Episode</h2>
+        <p class="band-note">Semua field teks bebas: tambah drama, season, atau episode tanpa batas.</p>
+      </div>
+      <div class="panel">
+        <div class="drama-row">
+          <div>
+            <label for="dramaSelect">Pilih Drama</label>
+            <div class="drama-select-row">
+              <select id="dramaSelect" onchange="onDramaChange()"><option value="">-- Pilih Drama --</option></select>
+              <button type="button" class="btn-mini" onclick="toggleDramaBox('newDramaBox')">+ Drama Baru</button>
+              <button type="button" class="btn-mini" id="dramaDeleteBtn" onclick="deleteCurrentDrama()" title="Hapus drama terpilih beserta semua episode-nya">Hapus Drama</button>
+            </div>
+          </div>
+          <div>
+            <label for="dramaSeasonSelect">Pilih Season</label>
+            <div class="drama-select-row">
+              <select id="dramaSeasonSelect" onchange="onDramaSeasonChange()"><option value="">-- Pilih Season --</option></select>
+              <button type="button" class="btn-mini" onclick="toggleDramaBox('newSeasonBox')">+ Tambah Season</button>
+            </div>
+          </div>
+          <div>
+            <label for="dramaEpisodeSelect">Pilih Episode</label>
+            <div class="drama-select-row">
+              <select id="dramaEpisodeSelect" onchange="onDramaEpisodeChange()"><option value="">-- Episode Baru --</option></select>
+              <button type="button" class="btn-mini" onclick="toggleDramaBox('newEpisodeBox')">+ Tambah Episode</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="newDramaBox" class="drama-inline-box">
+          <div class="split">
+            <div>
+              <label for="newDramaTitle">Judul Drama</label>
+              <input id="newDramaTitle" type="text" placeholder="misal: Judul drama kamu">
+            </div>
+            <div>
+              <label for="newDramaDesc">Deskripsi Drama</label>
+              <input id="newDramaDesc" type="text" placeholder="misal: Deskripsi singkat drama">
+            </div>
+          </div>
+          <div class="prompt-actions">
+            <button type="button" class="btn-primary" onclick="createDrama()">Simpan Drama</button>
+            <button type="button" class="btn-mini" onclick="toggleDramaBox('newDramaBox', false)">Batal</button>
+          </div>
+        </div>
+
+        <div id="newSeasonBox" class="drama-inline-box">
+          <label for="newSeasonInput">Nomor / Nama Season (bebas, misal: 1, 2, 5, Spesial)</label>
+          <div class="drama-select-row">
+            <input id="newSeasonInput" type="text" placeholder="misal: 1">
+            <button type="button" class="btn-primary" onclick="addDramaSeason()">Pakai Season</button>
+            <button type="button" class="btn-mini" onclick="toggleDramaBox('newSeasonBox', false)">Batal</button>
+          </div>
+        </div>
+
+        <div id="newEpisodeBox" class="drama-inline-box">
+          <label for="newEpisodeInput">Nomor Episode (bebas, misal: 1, 2, 12, 31)</label>
+          <div class="drama-select-row">
+            <input id="newEpisodeInput" type="text" placeholder="misal: 1">
+            <button type="button" class="btn-primary" onclick="addDramaEpisode()">Pakai Episode</button>
+            <button type="button" class="btn-mini" onclick="toggleDramaBox('newEpisodeBox', false)">Batal</button>
+          </div>
+        </div>
+
+        <div class="split" style="margin-top:16px">
+          <div>
+            <label for="dramaEpTitle">Judul Episode</label>
+            <input id="dramaEpTitle" type="text" placeholder="misal: Kopi Hitam Tanpa Gula">
+          </div>
+          <div>
+            <label for="dramaDuration">Durasi (maksimal 90 detik)</label>
+            <select id="dramaDuration">
+              <option value="15">15 detik (1 clip x 15 detik)</option>
+              <option value="30" selected>30 detik (2 clip x 15 detik)</option>
+              <option value="45">45 detik (2 clip)</option>
+              <option value="60">60 detik (2 clip)</option>
+              <option value="90">90 detik (2 clip)</option>
+            </select>
+          </div>
+          <div>
+            <label for="dramaAspect">Aspect ratio (bisa diedit)</label>
+            <input id="dramaAspect" type="text" list="dramaAspectList" value="9:16" placeholder="9:16">
+            <datalist id="dramaAspectList">
+              <option value="9:16"></option>
+              <option value="16:9"></option>
+              <option value="1:1"></option>
+              <option value="4:5"></option>
+              <option value="3:4"></option>
+              <option value="2:3"></option>
+              <option value="21:9"></option>
+            </datalist>
+          </div>
+        </div>
+
+        <label for="dramaSynopsis" style="margin-top:16px">Sinopsis (bisa diedit)</label>
+        <textarea id="dramaSynopsis" rows="5" placeholder="Tulis sinopsis episode, bisa diedit kapan saja..."></textarea>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="band-head">
+        <span class="marker">02</span>
+        <h2>Karakter, Background &amp; Voice Lock</h2>
+        <p class="band-note">Pilih karakter dan gambar background dari Library (reuse assetId, jangan re-upload).</p>
+      </div>
+      <input type="text" id="dramaCharSearch" class="drama-lib-search" placeholder="Cari nama karakter di Library…" oninput="renderDramaCharacterLibrary()">
+      <div id="dramaCharLibrary" class="drama-lib-grid"></div>
+      <div class="prompt-actions">
+        <button type="button" class="btn-mini" onclick="toggleDramaBox('dramaNewCharBox')">+ Tambah Karakter Baru ke Library</button>
+      </div>
+      <div id="dramaNewCharBox" class="drama-inline-box">
+        <div class="split">
+          <div>
+            <label for="dramaNewCharName">Nama Karakter (unik)</label>
+            <input id="dramaNewCharName" type="text" placeholder="misal: Pak Arya">
+            <label for="dramaNewCharGender" style="margin-top:10px">Gender / Pronoun</label>
+            <input id="dramaNewCharGender" type="text" placeholder="misal: He / She">
+            <label for="dramaNewCharType" style="margin-top:10px">Tipe Karakter (teks bebas)</label>
+            <input id="dramaNewCharType" type="text" placeholder="misal: Pemilik Angkringan / Ojol / Misteri">
+          </div>
+          <div>
+            <label for="dramaNewCharRemark">Remark / Voice Lock</label>
+            <textarea id="dramaNewCharRemark" rows="3" placeholder="misal: Indonesian male, 60 years old, LOW pitch, LOW speed, calm, warm, gentle, slight Javanese accent"></textarea>
+            <label for="dramaNewCharSheet" style="margin-top:10px">Character Sheet (opsional jika baru)</label>
+            <input id="dramaNewCharSheet" type="file" accept="image/*">
+          </div>
+        </div>
+        <div class="prompt-actions">
+          <button type="button" class="btn-primary" onclick="saveNewDramaCharacter()">Simpan ke Library</button>
+          <button type="button" class="btn-mini" onclick="toggleDramaBox('dramaNewCharBox', false)">Batal</button>
+        </div>
+      </div>
+
+      <div id="dramaSelectedChars" class="drama-selected-list"></div>
+      <div id="dramaVoiceLockPreview" class="drama-voice-box">Voice lock otomatis muncul setelah karakter dipilih.</div>
+
+      <h3 style="font-family:var(--serif);font-weight:600;font-size:16px;margin:20px 0 8px">Library Background (Gambar)</h3>
+      <input type="text" id="dramaBgSearch" class="drama-lib-search" placeholder="Cari nama background di Library…" oninput="renderDramaBgLibrary()">
+      <div id="dramaBgLibrary" class="drama-lib-grid"></div>
+      <div class="prompt-actions">
+        <button type="button" class="btn-mini" onclick="toggleDramaBox('dramaNewBgBox')">+ Upload Background Baru ke Library</button>
+      </div>
+      <div id="dramaNewBgBox" class="drama-inline-box">
+        <div class="split">
+          <div>
+            <label for="dramaNewBgName">Nama Background (unik)</label>
+            <input id="dramaNewBgName" type="text" placeholder="misal: Lokasi Malam Hujan">
+          </div>
+          <div>
+            <label for="dramaNewBgFile">Gambar Background</label>
+            <input id="dramaNewBgFile" type="file" accept="image/*">
+          </div>
+        </div>
+        <div class="prompt-actions">
+          <button type="button" class="btn-primary" onclick="saveNewBackground()">Simpan ke Library Background</button>
+          <button type="button" class="btn-mini" onclick="toggleDramaBox('dramaNewBgBox', false)">Batal</button>
+        </div>
+      </div>
+      <div id="dramaSelectedBgs" class="drama-selected-list"></div>
+    </section>
+
+    <section class="band">
+      <div class="band-head">
+        <span class="marker">03</span>
+        <h2>Prompt Clip &amp; Simpan Episode</h2>
+        <p class="band-note">Edit prompt manual lalu simpan ke SQLite supaya bisa di-load lagi besok.</p>
+      </div>
+      <div class="scene-actions">
+        <button type="button" id="dramaGenBtn" class="btn-primary" onclick="generateDramaPrompt()">Generate</button>
+        <button type="button" id="dramaSaveEpBtn" onclick="saveDramaEpisode()">Simpan Episode</button>
+        <span id="dramaSaveStatus" style="font-size:12.5px;color:var(--dim);align-self:center"></span>
+      </div>
+      <div class="scene-grid">
+        <div class="scene-cell">
+          <p class="scene-name">Clip 1 <span>Prompt editable</span></p>
+          <textarea id="dramaClip1" class="slate" spellcheck="false" placeholder="Prompt Clip 1 akan muncul di sini setelah Generate..."></textarea>
+          <div class="prompt-actions">
+            <button type="button" class="btn-mini" onclick="copyPrompt('dramaClip1')">Copy</button>
+            <button type="button" class="btn-mini" onclick="resetPrompt('dramaClip1')">Reset ke asli</button>
+          </div>
+        </div>
+        <div class="scene-cell">
+          <p class="scene-name">Clip 2 <span>Prompt editable</span></p>
+          <textarea id="dramaClip2" class="slate" spellcheck="false" placeholder="Prompt Clip 2 akan muncul di sini setelah Generate..."></textarea>
+          <div class="prompt-actions">
+            <button type="button" class="btn-mini" onclick="copyPrompt('dramaClip2')">Copy</button>
+            <button type="button" class="btn-mini" onclick="resetPrompt('dramaClip2')">Reset ke asli</button>
+          </div>
+        </div>
+      </div>
+      <div id="dramaWarnings" style="display:none;margin-top:12px;color:#c25b3a;font-size:13px"></div>
+    </section>
+
+    <section class="band">
+      <div class="band-head">
+        <span class="marker">04</span>
+        <h2>Generate video</h2>
+        <p class="band-note">Pakai prompt dari text box di atas + Library assetId karakter terpilih.</p>
+      </div>
+      <div class="run-group">
+        <div class="run-row">
+          <button type="button" class="btn-run" onclick="generateDramaVideo(0)">▶ Scene 1</button>
+          <button type="button" class="btn-run" onclick="generateDramaVideo(1)">▶ Scene 2</button>
+        </div>
+      </div>
+    </section>
+
+  </div><!-- /#tab-drama -->
 
 </div>
 <script src="/app.js"></script>
