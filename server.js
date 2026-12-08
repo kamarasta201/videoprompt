@@ -43,7 +43,17 @@ try {
 
 async function callGemini(apiKey, prompt, images=[]) {
   const parts = [{ text: prompt }];
-  for (const b64 of images) parts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } });
+  // Terima string base64 (lama) atau {data, mimeType, label} (baru).
+  // `label` jadi teks penanda sebelum gambarnya, biar Gemini bisa bedain
+  // frame video vs character sheet. Tanpa b64 = cuma teks penanda.
+  for (const img of images) {
+    if (!img) continue;
+    const b64 = typeof img === 'string' ? img : img.data;
+    const mimeType = typeof img === 'string' ? 'image/jpeg' : (img.mimeType || 'image/jpeg');
+    const label = typeof img === 'string' ? null : img.label;
+    if (label) parts.push({ text: label });
+    if (b64) parts.push({ inlineData: { mimeType, data: b64 } });
+  }
   const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -66,25 +76,55 @@ async function callGemini(apiKey, prompt, images=[]) {
   return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
 }
 
+// ===== Aturan suara: SATU-SATUNYA, cuma lihat gambar. Manusia atau bukan. =====
+const VOICE_RULE = `VOICE RULE (decide per character, ONLY from the character sheet image provided in this request):
+- If the character in the image is a HUMAN: allowed to speak, max 5-6 words, format: says in Indonesian: "..."
+- If the character in the image is NOT a human (ANY non-human: snake, cat, any animal, creature, robot, object): NEVER use says. NEVER use dialog. NEVER use "says in Indonesian". Use ONLY the sound that species makes, matching the image. Examples: snake = [hiss], cat = [miaw], dog = [guk], bird = [chirp].
+Decide human or not from the image ALONE. Never from the name, never from gender, never from any metadata.`;
+
+// Ambil gambar character sheet dari SQLite berdasarkan nama, buat dikirim ke Gemini.
+function getCharacterImages(names) {
+  if (!db) return [];
+  try {
+    const stmt = db.prepare('SELECT name, base64, thumbnail FROM characters WHERE name = ? LIMIT 1');
+    const out = [];
+    for (const n of (names || [])) {
+      if (!n) continue;
+      const row = stmt.get(n);
+      // Pakai yang full (base64). Thumbnail 150px terlalu kecil buat Gemini baca spesies.
+      const b64 = (row && row.base64) || (row && row.thumbnail) || '';
+      if (b64) out.push({ data: b64, mimeType: 'image/jpeg', name: row.name });
+    }
+    return out;
+  } catch(e) {
+    console.log('Gagal ambil gambar karakter:', e.message);
+    return [];
+  }
+}
+
 app.post('/api/analyze-frames', async (req, res) => {
   try {
     const { geminiApiKey, frames, characters } = req.body; // <-- characters-nya diambil di sini, biar gak undefined
     if (!geminiApiKey) return res.status(400).json({ error: 'Gemini API Key wajib' });
-    const charList = (characters||[]).map(c=>`${c.name} (${c.remark||c.gender||''})`).join(', ') || 'karakter dari character sheet';
+    const charList = (characters||[]).map(c=>c.name).filter(Boolean).join(', ') || 'karakter dari character sheet';
+    const charImages = getCharacterImages((characters||[]).map(c=>c.name));
     const prompt = `Analisis frames video ini. Video ini CUMA referensi gerakan / aksi / kamera / transisi. JANGAN pakai nama / wujud yang ada di video.
 Yang main di SEMUA scene, Scene 1 DAN Scene 2, HANYA karakter dari character sheet ini: ${charList}.
 DILARANG pakai nama yang ada di video kalau nama itu tidak ada di character sheet. Kalau video-nya Kams tapi character sheet-nya Zaku, maka Scene 1 DAN Scene 2 HARUS Zaku, bukan Kams. Jangan bikin Scene 1 Kams, Scene 2 Zaku. Semua Zaku.
 Buat 2 scene, tiap scene 3x5 detik.
 Format per scene: Scene 1 (0-15s): [5s 1] Deskripsi + transisi (8-10 kata) ...
 JANGAN terlalu literal. Pakai visual sinematik + metafora, bukan CCTV. Aksi utamanya tetep sama kayak di video, yang diganti cuma SIAPA yang ngelakuinnya.
-Aturan suara PER KARAKTER, WAJIB dipatuhi, jangan ditukar:
-- Kalau karakter di character sheet adalah manusia / humanoid: BOLEH dialog, max 5 kata, format: says in Indonesian: "..."
-- Kalau karakter di character sheet adalah ULAR (seperti Zaku): DILARANG dialog manusia. DILARANG says in Indonesian. HANYA boleh hiss / desis. Format: [hiss] atau hiss. Contoh: "Zaku melingkar... [hiss]".
-- Kalau karakter di character sheet adalah KUCING: DILARANG dialog manusia. HANYA miaw / purr.
-- Kalau karakter di character sheet adalah HEWAN lain: HANYA suara spesies-nya (oink, guk, dll), DILARANG says in Indonesian.
-Kalau ada 2 karakter, 1 manusia + 1 ular, maka yang manusia BOLEH ngomong, yang ular HANYA hiss, jangan sampai ular-nya ikut ngomong.
+${VOICE_RULE}
 Akhiri tiap scene dengan: No music, no voice-over, no text, no subtitles, no watermark, no logo.`;
-    const text = await callGemini(geminiApiKey, prompt, frames || []);
+    // Frames video dulu, lalu character sheet. Keduanya dikasih penanda teks biar Gemini
+    // gak ketuker antara frame video (referensi gerakan) dan gambar karakter (penentu spesies).
+    const allImages = [
+      { data: null, label: `=== ${(frames||[]).length} FRAME VIDEO (referensi gerakan/camera SAJA, bukan penentu siapa yang main) ===` },
+      ...(frames||[]).map(b64 => ({ data: b64, mimeType: 'image/jpeg' })),
+      { data: null, label: `=== CHARACTER SHEET (INI penentu siapa yang main & suaranya) ===` },
+      ...charImages.map(c => ({ data: c.data, mimeType: c.mimeType, label: `character sheet: ${c.name}` }))
+    ];
+    const text = await callGemini(geminiApiKey, prompt, allImages);
     res.json({ text });
   } catch(e){ 
     if (String(e.message).includes('RATE_LIMIT')) return res.status(429).json({ error: e.message });
@@ -95,12 +135,14 @@ Akhiri tiap scene dengan: No music, no voice-over, no text, no subtitles, no wat
 
 app.post('/api/make-palette', async (req, res) => {
   try {
-    const { geminiApiKey, songData, lyrics } = req.body;
+    const { geminiApiKey, songData, lyrics, characters } = req.body;
     if (!geminiApiKey) return res.status(400).json({ error: 'Gemini API Key wajib' });
+    const charImages = getCharacterImages((characters||[]).map(c=>c.name));
     const prompt = `Buat color palette untuk lagu ini. Song data: ${songData||''}. Lyrics (cuplikan): ${(lyrics||'').slice(0,500)}.
 Balas HANYA JSON: {"palette": ["#HEX1","#HEX2","#HEX3","#HEX4","#HEX5"], "reason": "1 kalimat"}.
-Palette harus sesuai mood lagu, bukan default. 5 warna HEX.`;
-    const text = await callGemini(geminiApiKey, prompt);
+Palette harus sesuai mood lagu, bukan default. 5 warna HEX.
+${VOICE_RULE}`;
+    const text = await callGemini(geminiApiKey, prompt, charImages);
     const m = text.match(/\{[\s\S]*\}/);
     res.json(m ? JSON.parse(m[0]) : { palette: ['#FF1D8E','#FF6B1A','#00F0FF','#1B143F','#FFD600'], reason: 'Fallback' });
   } catch(e){ 
@@ -114,20 +156,21 @@ app.post('/api/make-mv', async (req, res) => {
   try {
     const { geminiApiKey, lyrics, characters, perspective, relationship, songData, palette } = req.body;
     if (!geminiApiKey) return res.status(400).json({ error: 'Gemini API Key wajib' });
-    const charList = (characters||[]).map(c=>`${c.name} (${c.gender||''})`).join(', ') || '1 karakter';
+    const charList = (characters||[]).map(c=>c.name).filter(Boolean).join(', ') || '1 karakter';
+    const charImages = getCharacterImages((characters||[]).map(c=>c.name));
     const paletteLine = palette && palette.length ? `Color grading: [${palette.join(', ')}], consistent color grading across all scenes, do not change palette.` : '';
-    const prompt = `Write the entire MV prompt in English. Visual descriptions in English. Dialog (if any) stays in Indonesian with format: says in Indonesian: "...".
+    const prompt = `Write the entire MV prompt in English. Visual descriptions in English. Dialog (if any) stays in Indonesian.
 Buat MV prompt untuk lagu ini.
 Karakter: ${charList}. Perspektif: ${perspective||''}. Relationship: ${relationship||''}.
 Song data: ${songData||''}.
 Lyrics: ${lyrics}
 ${paletteLine}
+${VOICE_RULE}
 Aturan: 2 scene, tiap scene 3x5 detik. Tiap 5s: 1-2 aksi utama + breathing pause + transisi 8-10 kata, max 1 Fade per scene.
 Jangan terlalu literal dari lirik, pakai metafora sinematik. Jangan kunci metafora ke kesepian / kursi kosong / kopi dingin / dll.
-Jika karakter humanoid bisa bicara, dialog max 5 kata, format: says in Indonesian: "...". Jika tidak, Silent + suara spesies.
 Akhiri tiap scene dengan: No music, no voice-over, no text, no subtitles, no watermark, no logo.
 Jangan hardcode nama karakter / jumlah karakter / gender / emosi / palet di template.`;
-    let text = await callGemini(geminiApiKey, prompt);
+    let text = await callGemini(geminiApiKey, prompt, charImages);
 
     // Cuma 1 tambalan, yang paling aman: kalau ada Scene 2, tempel palet ke Scene 1 juga. Kalau gak ada Scene 2, biarin apa adanya, jangan dihapus, jangan di-retry
     if (palette && palette.length && text.includes('Scene 2') && !text.split(/Scene 2/i)[0].includes('Color grading')) {
@@ -147,23 +190,25 @@ app.post('/api/make-mv-scene', async (req, res) => {
   try {
     const { geminiApiKey, lyrics, characters, perspective, relationship, palette, scene } = req.body;
     if (!geminiApiKey) return res.status(400).json({ error: 'Gemini API Key wajib' });
-    const charList = (characters||[]).map(c=>`${c.name} (${c.gender||''})`).join(', ') || '1 karakter';
+    const charList = (characters||[]).map(c=>c.name).filter(Boolean).join(', ') || '1 karakter';
     const paletteLine = palette && palette.length ? `Color grading: [${palette.join(', ')}], consistent color grading across all scenes, do not change palette.` : '';
 
     const isScene1 = scene === 1;
-    const prompt = `Write MV prompt in English, dialog in Indonesian: says in Indonesian: "...".
+    const charImages = getCharacterImages((characters||[]).map(c=>c.name));
+    const prompt = `Write MV prompt in English, dialog in Indonesian.
 Characters: ${charList}. Perspective: ${perspective||''}. Relationship: ${relationship||''}.
 Lyrics (short): ${(lyrics||'').slice(0,800)}
 ${paletteLine}
+${VOICE_RULE}
 Rules: ONLY 1 scene, ${isScene1 ? 'Scene 1, time 00:00-00:15' : 'Scene 2, time 00:15-00:30, continuation from Scene 1'}. 3x5s only. Each 5s: 1 action + breathing pause + transition 8-10 words, max 1 Fade.
-ALL Visual + Breathing + Transition MUST be in English. NEVER write Transition in Indonesian. Dialog ONLY in format: says in Indonesian: "...", max 5 words, only if humanoid speaks. Do NOT write Dialog: "..." or Transition in Indonesian.
+ALL Visual + Breathing + Transition MUST be in English. NEVER write Transition in Indonesian. Do NOT write Dialog: "..." or Transition in Indonesian.
 Format:
 ${isScene1 ? 'Scene 1' : 'Scene 2'}
 ${isScene1 ? '[00:00-00:05] Visual: ... Breathing: ... Transition: ...\n[00:05-00:10] ...\n[00:10-00:15] ...' : '[00:15-00:20] Visual: ... Breathing: ... Transition: ...\n[00:20-00:25] ...\n[00:25-00:30] ...'}
 No music, no voice-over, no text, no subtitles, no watermark, no logo.
-Do not be too literal from lyrics. Dialog max 5 words if humanoid.`;
+Do not be too literal from lyrics.`;
 
-    let text = await callGemini(geminiApiKey, prompt);
+    let text = await callGemini(geminiApiKey, prompt, charImages);
     // Server yang tempel palet, jangan percaya Gemini. Kalau belum ada, tempel. Kalau udah ada, biarin.
     if (palette && palette.length && !text.includes('Color grading')) {
       text = text.trim() + `\n\nColor grading: [${palette.join(', ')}], consistent color grading across all scenes, do not change palette.`;

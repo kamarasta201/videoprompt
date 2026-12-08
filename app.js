@@ -1,7 +1,6 @@
 // app.js - Video to Prompt + SQLite Library + Remark + Thumbnail Kompress - FIXED
 let mvCharacters = []; window.mvCharacters = mvCharacters;
 let lockedPalette = [];
-let currentJobId = null;
 let vidgenApiKey = localStorage.getItem('vidgenApiKey') || '';
 let geminiKeys = JSON.parse(localStorage.getItem('geminiKeys') || '[]');
 if (!geminiKeys.length && localStorage.getItem('geminiApiKey')) geminiKeys = [localStorage.getItem('geminiApiKey')];
@@ -13,6 +12,72 @@ function getNextGeminiKey(){
   geminiKeyIndex = (geminiKeyIndex + 1) % geminiKeys.length;
   return k;
 }
+
+// ===== Prompt editable: textarea + Copy + Reset ke asli =====
+// _promptOriginal[id] = teks asli dari Gemini/analisa, disimpan waktu pertama ditulis.
+// Reset mengembalikan ke teks itu. Kalau user edit, origin-nya TIDAK ikut berubah.
+const _promptOriginal = {};
+
+// Baca isi terkini. .value, BUKAN .textContent/.innerText:
+// di <textarea>, .textContent/.innerText = teks default (bukan hasil editan user).
+function promptText(id){
+  const el = document.getElementById(id);
+  if (!el) return '';
+  return (typeof el.value === 'string') ? el.value : (el.textContent || '');
+}
+
+// Tulis prompt baru + simpan sebagai "asli" untuk Reset.
+// Pakai .value juga, biar editan sebelumnya benar-benar tertimpa.
+function setPrompt(id, text){
+  const el = document.getElementById(id);
+  if (!el) return;
+  const val = text || '';
+  if (el.tagName === 'TEXTAREA') { el.value = val; _promptOriginal[id] = val; }
+  else { el.textContent = val; _promptOriginal[id] = val; }
+}
+
+async function copyPrompt(id){
+  const text = promptText(id);
+  if (!text.trim()) return alert('Prompt masih kosong.');
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      // fallback: browser tanpa Clipboard API (mis. http non-localhost)
+      const ta = document.getElementById(id);
+      ta.select(); document.execCommand('copy');
+      window.getSelection().removeAllRanges();
+    }
+    flashButton(id, 'Tersalin!');
+  } catch(e){
+    alert('Gagal copy: '+e.message+'\nBlok manual aja isinya, semua sudah terseleksi.');
+    const ta = document.getElementById(id); if (ta && ta.select) ta.select();
+  }
+}
+
+function resetPrompt(id){
+  const orig = _promptOriginal[id];
+  if (typeof orig === 'undefined') return alert('Belum ada versi asli untuk dibalikin.');
+  if (!confirm('Balikin prompt ini ke versi asli dari Gemini? Editan kamu akan hilang.')) return;
+  const el = document.getElementById(id);
+  if (el && el.tagName === 'TEXTAREA') el.value = orig; else if (el) el.textContent = orig;
+}
+
+// Umpan balik kecil di tombol Copy, biar user tahu berhasil.
+// Pakai nextElementSibling, JANGAN querySelector dari parentElement:
+// untuk #mvOutput parent-nya <section>, jadi querySelector bisa nemu
+// .prompt-actions milik Scene 1 dan salah tombol yang kedip.
+function flashButton(id, msg){
+  const ta = document.getElementById(id);
+  const box = ta && ta.nextElementSibling;
+  if (!box || !box.classList || !box.classList.contains('prompt-actions')) return;
+  const copyBtn = box.querySelector('button');
+  if (!copyBtn) return;
+  const asli = copyBtn.textContent;
+  copyBtn.textContent = msg; copyBtn.disabled = true;
+  setTimeout(()=>{ copyBtn.textContent = asli; copyBtn.disabled = false; }, 1200);
+}
+
 // HANYA 1 saveKeys - yang split per baris. Yang lama sudah dihapus.
 function saveKeys(){
   const gRaw = document.getElementById('geminiKey')?.value || '';
@@ -91,6 +156,8 @@ function addCharacterSlot(){
       mvCharacters[idx].base64 = fullBase64;
       mvCharacters[idx].assetId = ''; mvCharacters[idx].assetUrl = '';
       window.mvCharacters = mvCharacters;
+      // Gambar baru = karakter baru: buang video lama dari layar.
+      clearVidgenResults();
       div.querySelector('.char-status').textContent='OK: '+f.name;
       try {
         const thumb = await makeThumbnail(r.result, 150, 0.7);
@@ -171,6 +238,9 @@ async function pickFromLibrary(elOrIdx, id){
   if (!img) { img = document.createElement('img'); img.className='char-thumb-preview'; img.style.cssText='width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid #ccc;margin-top:6px;display:block'; slot.appendChild(img); }
   if (c.thumbnail && c.thumbnail.length < 30000) img.src = 'data:image/jpeg;base64,' + c.thumbnail;
   refreshPerspective();
+  // Karakter di slot ganti lewat Library -> buang video lama, biar
+  // Generate Scene 1/2 pakai karakter BARU, bukan hasil generate sebelumnya.
+  clearVidgenResults();
 }
 
 async function makePalette(){
@@ -246,10 +316,10 @@ async function analyzeVideo(){
       break;
     }
     if (d?.error) throw new Error(d.error);
-    document.getElementById('videoOutput').textContent = d.text||'';
+    setPrompt('videoOutput', d.text||'');
     const parts = (d.text||'').split(/(?=Scene 2)/i);
-    document.getElementById('chunk0-prompt').textContent = parts[0]||d.text||'';
-    document.getElementById('chunk1-prompt').textContent = parts[1] ? ('Scene 2'+parts[1]) : '';
+    setPrompt('chunk0-prompt', parts[0]||d.text||'');
+    setPrompt('chunk1-prompt', parts[1] ? ('Scene 2'+parts[1]) : '');
   }catch(e){ alert('Error: '+e.message); }
   btn.disabled=false; btn.textContent='Analisa Video (Split 2 Scenes)';
 }
@@ -277,10 +347,10 @@ async function makeMV(){
     }
     if (d?.error) throw new Error(d.error);
     let displayText = d.text||'';
-    document.getElementById('mvOutput').textContent = displayText;
+    setPrompt('mvOutput', displayText);
     const parts=(displayText||'').split(/(?=Scene 2)/i);
-    document.getElementById('chunk0-prompt').textContent = parts[0]||displayText||'';
-    document.getElementById('chunk1-prompt').textContent = parts[1] ? ('Scene 2'+parts[1]) : '';
+    setPrompt('chunk0-prompt', parts[0]||displayText||'');
+    setPrompt('chunk1-prompt', parts[1] ? ('Scene 2'+parts[1]) : '');
   }catch(e){ alert('Error: '+e.message); }
   btn.disabled=false; btn.textContent='Buat Prompt MV (Step 2)';
 }
@@ -308,27 +378,109 @@ async function makeMVScene(sceneNum){
       break;
     }
     if (d?.error) throw new Error(d.error);
-    document.getElementById(sceneNum===1 ? 'chunk0-prompt' : 'chunk1-prompt').textContent = d.text||'';
-    document.getElementById('mvOutput').textContent =
-      (document.getElementById('chunk0-prompt').textContent||'') + '\n\n---\n\n' + (document.getElementById('chunk1-prompt').textContent||'');
+    // Cuma scene yang diminta yang ditimpa. Scene lain dibiarkan apa adanya,
+    // jadi editan user di scene sebelah tidak ikut terhapus.
+    setPrompt(sceneNum===1 ? 'chunk0-prompt' : 'chunk1-prompt', d.text||'');
+    setPrompt('mvOutput', promptText('chunk0-prompt') + '\n\n---\n\n' + promptText('chunk1-prompt'));
   }catch(e){ alert('Error: '+e.message); }
   btn.disabled=false; btn.textContent='Buat Scene '+sceneNum;
 }
 
+// ===== Generate Video: 1 jalur dari #chunk0-prompt / #chunk1-prompt, karakter dari slot (Library / assetId) =====
+let lastVidgenBtn = null;
+document.addEventListener('click', (e) => {
+  const t = (e.target && e.target.closest) ? e.target.closest('button[onclick^="generateVidgenVideo"]') : null;
+  if (t) lastVidgenBtn = t;
+}, true);
+
+// State PER TOMBOL, biar Scene 1 & Scene 2 gak saling nimpa.
+function vidgenState(btn){
+  if (!btn.__vidgen) btn.__vidgen = { jobId:null, timer:null, label:btn.textContent };
+  return btn.__vidgen;
+}
+// Kotak hasil ditaruh di akhir .run-group (full width), JANGAN di dalam <button>.
+// Kalau <video> dimasukkan ke dalam tombol, klik berikutnya kena <video>, bukan tombolnya,
+// dan label tombol hilang permanen -> itu penyebab "tombol jadi ga ada / ga jalan".
+function vidgenResultBox(btn, sceneIndex){
+  const host = btn.closest('.run-group') || btn.parentElement || btn;
+  let box = host.querySelector('.vidgen-result[data-scene="'+sceneIndex+'"]');
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'vidgen-result';
+    box.setAttribute('data-scene', String(sceneIndex));
+    box.style.cssText = 'margin-top:12px';
+    host.appendChild(box);
+  }
+  return box;
+}
+// Balikin tombol ke keadaan normal: label asli, gak disabled, timer mati.
+function vidgenRestore(btn){
+  const st = vidgenState(btn);
+  if (st.timer) { clearInterval(st.timer); st.timer = null; }
+  st.jobId = null;
+  btn.disabled = false;
+  btn.textContent = st.label;
+}
+// Buang semua hasil lama. Dipanggil waktu karakter di slot ganti lewat Library,
+// biar video Kams yang lama gak nyangkut pas slotnya udah jadi Zaku.
+function clearVidgenResults(){
+  document.querySelectorAll('.vidgen-result').forEach(el => { el.innerHTML = ''; });
+  document.querySelectorAll('button[onclick^="generateVidgenVideo"]').forEach(b => {
+    if (b.__vidgen) vidgenRestore(b);
+  });
+}
+
+// Tampilkan hasil video di kotak terpisah (BUKAN di dalam tombol).
+// Dipakai inline style karena index.html (opsi C) tidak boleh diubah.
+function vidgenShowResult(box, url){
+  if (!url) { box.textContent = 'Selesai, tapi URL video kosong.'; return; }
+  const safe = String(url).replace(/"/g,'&quot;');
+  box.innerHTML =
+    '<video controls src="'+safe+'" style="width:100%;display:block;border-radius:10px;background:#1A191F"></video>' +
+    '<a href="'+safe+'" target="_blank" rel="noopener" ' +
+    'style="display:inline-block;margin-top:10px;padding:9px 15px;border:1px solid #1A191F;border-radius:9px;' +
+    'background:#FCFCFA;color:#1A191F;font-family:inherit;font-size:13px;font-weight:600;text-decoration:none">' +
+    'Download</a>';
+}
+
 async function generateVidgenVideo(sceneIndex){
+  // Tombol yang diklik: dari rekaman capture, atau event.currentTarget kalau ada.
+  // event.target bisa jadi <video>/<a> hasil generate sebelumnya -> jangan dipakai.
+  const ev = (typeof window !== 'undefined' && window.event) || null;
+  let btn = (ev && ev.currentTarget && ev.currentTarget.tagName === 'BUTTON') ? ev.currentTarget : null;
+  if (!btn && lastVidgenBtn && lastVidgenBtn.isConnected) btn = lastVidgenBtn;
+  if (!btn) btn = document.querySelector('button[onclick="generateVidgenVideo(' + sceneIndex + ')"]');
+  if (!btn) return alert('Tombol Generate tidak ketemu');
+  const st = vidgenState(btn);
+
   const apiKey = vidgenApiKey || localStorage.getItem('vidgenApiKey') || document.getElementById('vidgenKey')?.value;
   if(!apiKey) return alert('Isi Vidgen API Key dulu');
-  const promptChunks=[document.getElementById('chunk0-prompt')?.innerText, document.getElementById('chunk1-prompt')?.innerText];
-  if(!promptChunks[sceneIndex]) return alert('Prompt tidak ditemukan - Buat Prompt MV dulu');
-  const validChars=(window.mvCharacters||mvCharacters||[]).filter(c=>c.base64 && c.name);
-  if(validChars.length===0) return alert('Upload character sheet dulu di tab Buat MV (Browse + isi Nama) atau pilih dari Library');
-  const charsToSend=validChars.slice(0,3);
+  // Ambil isi TERKINI dari textarea. WAJIB .value, bukan .innerText:
+  // innerText di <textarea> mengembalikan teks default, BUKAN yang sudah diedit user.
+  const promptChunks = [promptText('chunk0-prompt'), promptText('chunk1-prompt')];
+  if(!promptChunks[sceneIndex] || !promptChunks[sceneIndex].trim()) return alert('Prompt tidak ditemukan - Buat Scene dulu');
+
+  // Sumber SAMA kayak Analisa + Buat Prompt: slot karakter yang kepilih.
+  // Cukup nama + (assetId ATAU base64). Gak butuh file input Browse sama sekali,
+  // jadi karakter dari Library jalan walau Browse-nya "No file selected".
+  const chars=(window.mvCharacters||mvCharacters||[]).filter(c=>c.name && (c.assetId || c.base64));
+  if(chars.length===0) return alert('Pilih karakter dari Library dulu (klik salah satu), atau upload character sheet baru lalu isi Nama.');
+
+  const charsToSend=chars.slice(0,3);
   const charNames=charsToSend.map(c=>c.name);
-  const btn=event.target; btn.disabled=true; btn.innerText='Uploading to Vidgen...';
+  const box = vidgenResultBox(btn, sceneIndex);
+
+  // Bunuh poll lama + buang video lama, biar karakter sebelumnya gak ke-cache di layar.
+  if (st.timer) { clearInterval(st.timer); st.timer = null; }
+  st.jobId = null;
+  box.innerHTML = '';
+  btn.disabled=true; btn.textContent='Uploading to Vidgen...';
   try{
     const references=[];
     for(const ch of charsToSend){
+      // Reuse assetId yang udah ada, JANGAN upload ulang ke Vidgen.
       if (ch.assetId) { references.push({assetId: ch.assetId, url: ch.assetUrl}); continue; }
+      // Cuma karakter baru (belum ada assetId) yang diupload sekali.
       const uploadRes=await fetch('/api/vidgen/upload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vidgenApiKey:apiKey,file:{base64:ch.base64}})});
       const uploadData=await uploadRes.json();
       if(!uploadData.asset && !uploadData.id) throw new Error('Upload failed untuk '+ch.name+': '+(uploadData.error||JSON.stringify(uploadData).slice(0,200)));
@@ -341,17 +493,40 @@ async function generateVidgenVideo(sceneIndex){
     const generateRes=await fetch('/api/vidgen/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vidgenApiKey:apiKey,prompt:promptChunks[sceneIndex],references,characterNames:charNames,duration:'15',ratio:'16:9',palette:lockedPalette})});
     const genData=await generateRes.json();
     if(!genData.jobId) throw new Error(genData.error||'Generate gagal');
-    currentJobId=genData.jobId; btn.innerText='Queued...';
-    const poll=setInterval(async()=>{
+    st.jobId=genData.jobId;
+    box.textContent='Queued...';
+    const myJob=st.jobId;
+    st.timer=setInterval(async()=>{
+      // Poll lama yang udah diganti: buang, jangan nulis ke layar.
+      if (st.jobId !== myJob) { clearInterval(st.timer); st.timer = null; return; }
       try{
-        const jobRes=await fetch(`/api/vidgen/jobs/${currentJobId}?vidgenApiKey=${apiKey}`);
+        const jobRes=await fetch(`/api/vidgen/jobs/${myJob}?vidgenApiKey=${apiKey}`);
         const jobData=await jobRes.json();
-        btn.innerText=jobData.status||'Processing...';
-        if(jobData.status==='Succeeded'||jobData.status==='succeeded'){ clearInterval(poll); btn.disabled=false; btn.innerHTML=`<video controls src="${jobData.resultUrl}" style="width:100%"></video> <a href="${jobData.resultUrl}" target="_blank">Download</a>`; }
-        else if(jobData.status==='Failed'||jobData.status==='failed'){ clearInterval(poll); btn.disabled=false; btn.innerText=`Error: ${jobData.errorMessage||'Gagal generate'}`; }
-      }catch(e){ clearInterval(poll); btn.disabled=false; btn.innerText='Poll error: '+e.message; }
+        if (st.jobId !== myJob) return;
+        const status=jobData.status||'Processing...';
+        if(status==='Succeeded'||status==='succeeded'){
+          clearInterval(st.timer); st.timer=null; st.jobId=null;
+          btn.disabled=false; btn.textContent=st.label;
+          vidgenShowResult(box, jobData.resultUrl);
+        }
+        else if(status==='Failed'||status==='failed'){
+          clearInterval(st.timer); st.timer=null; st.jobId=null;
+          btn.disabled=false; btn.textContent=st.label;
+          box.textContent='Error: '+(jobData.errorMessage||'Gagal generate');
+        }
+        else { box.textContent=status; }
+      }catch(e){
+        clearInterval(st.timer); st.timer=null; st.jobId=null;
+        btn.disabled=false; btn.textContent=st.label;
+        box.textContent='Poll error: '+e.message;
+      }
     },5000);
-  }catch(err){ btn.disabled=false; btn.innerText='Error: '+err.message; }
+  }catch(err){
+    if (st.timer) { clearInterval(st.timer); st.timer=null; }
+    st.jobId=null;
+    btn.disabled=false; btn.textContent=st.label;
+    box.textContent='Error: '+err.message;
+  }
 }
 document.addEventListener('DOMContentLoaded',()=>{
   const g=document.getElementById('geminiKey'); if(g) g.value=geminiKeys.join('\n');
