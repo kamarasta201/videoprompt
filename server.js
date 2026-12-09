@@ -40,6 +40,8 @@ const REF_STYLE = VIDEO_REF_STYLE === 'image' ? 'image' : 'ref';
 // Background dipakai sebagai frame pertama (00:00) di prompt. Matikan dengan VIDEO_BG_AS_START_FRAME=off.
 const BG_AS_START_FRAME = String(process.env.VIDEO_BG_AS_START_FRAME || 'on').toLowerCase() !== 'off';
 const BG_OPTS = { startFrame: BG_AS_START_FRAME };
+// Resolusi default per provider (nexabot 1080, vidgen 720p). Override: VIDEO_RESOLUTION=720|1080.
+const VIDEO_RESOLUTION = String(process.env.VIDEO_RESOLUTION || videoProvider.defaultResolution || '').trim();
 
 // ===== SQLite Character Library =====
 let db = null;
@@ -291,6 +293,7 @@ const providerInfo = (req, res) => res.json({
   providers: Object.keys(PROVIDERS),
   refStyle: REF_STYLE,
   bgAsStartFrame: BG_AS_START_FRAME,
+  resolution: VIDEO_RESOLUTION || (videoProvider.defaultResolution || null),
   capabilities: { upload: videoProvider.canUpload !== false, inlineMedia: !!videoProvider.needsInlineMedia }
 });
 app.get('/api/video/provider', providerInfo);
@@ -394,7 +397,8 @@ app.post('/api/vidgen/generate', async (req, res) => {
     }
     const out = await videoProvider.generate({
       key, base: videoBase, model: videoModel, publicBase: videoPublicBase,
-      prompt: finalPrompt, references: refsToSend, duration, ratio, resolution
+      prompt: finalPrompt, references: refsToSend, duration, ratio, resolution,
+      defaultResolution: VIDEO_RESOLUTION
     });
     if (!out.jobId) return res.status(502).json({ error: 'Provider tidak mengembalikan jobId', detail: out.raw });
     res.json({ jobId: out.jobId, status: out.status, provider: VIDEO_PROVIDER, raw: out.raw });

@@ -16,6 +16,8 @@ Salin `.env.example` → `.env` (sudah di-`.gitignore`). Semua nilai opsional.
 | `VIDEO_MODEL` | default provider | model video |
 | `VIDEO_PUBLIC_BASE` | default provider | dipakai kalau provider mengembalikan URL relatif (asset/referensi) |
 | `VIDEO_REF_STYLE` | ikut provider (`vidgen`=`ref`, `nexabot`=`image`) | gaya token referensi di prompt: `ref` (`Ref 1: Bimo`) atau `image` (`image 1 is Bimo`) |
+| `VIDEO_BG_AS_START_FRAME` | `on` | background dipakai sebagai **frame pertama (00:00)** di prompt; `off` = perilaku lama (`image 3 is the background`) |
+| `VIDEO_RESOLUTION` | ikut provider (`vidgen`=720p, `nexabot`=1080) | resolusi video yang dikirim ke vendor; nilai sah `720` / `1080` |
 | `PORT` | `3000` | port server |
 
 `server.js` membaca `.env` sendiri (parser 10 baris, tanpa dependency). Env dari shell menang.
@@ -94,6 +96,13 @@ termasuk nomor dobel) — `toProviderStyle()` merapikannya:
 Prompt episode lama di SQLite juga dirapikan saat dibuka (`normalizeLoadedDramaPrompts()`),
 jadi textbox langsung bersih; DB baru berubah kalau Anda menekan **Simpan Episode**.
 
+## Resolusi
+
+- Default per provider: `vidgen` -> `720p`, `nexabot` -> `1080` (output 1080x1920 untuk `9:16`).
+- Override global lewat `.env`: `VIDEO_RESOLUTION=720` atau `1080`.
+- Urutan prioritas: `resolution` dari payload -> `VIDEO_RESOLUTION` -> default provider. Hasil selalu dibatasi ke 720/1080.
+- Klien (`app.js`) tidak mengirim `resolution`, jadi yang berlaku adalah default provider / `.env`.
+- `GET /api/video/provider` menampilkan nilai efektif di field `resolution`.
 
 ## Kontrak normalisasi
 
@@ -125,6 +134,25 @@ Nama route `/api/vidgen/*` dipertahankan demi kompatibilitas frontend; maknanya 
 - `VIDEO_MODEL` jangan disamakan antar vendor.
 - Parser `.env` sederhana: tidak mendukung multi-baris, ekspansi variabel, atau `${...}`.
 
+## Background sebagai frame pertama
+
+Dengan `VIDEO_BG_AS_START_FRAME=on` (default), baris referensi background menjadi:
+
+```
+image 3 is the EXACT starting frame (frame 00:00) and exact initial scene. Generate the video
+continuing naturally from image 3 without altering the first frame, character positions, or
+camera angle. Use image 3 ONLY for the background and first frame, NEVER for a face.
+```
+
+Gaya `ref` (Vidgen): `Ref 3: EXACT starting frame (frame 00:00) and exact initial scene of <nama>.`
+
+Instruksi ke Gemini juga menambah: *Blok 1 starts EXACTLY at frame 00:00 of the background ref:
+do not change framing, character positions, or camera angle in the first block.*
+
+Urutan `references` **tidak** berubah (wajah dulu, background terakhir), jadi background tetap
+`image 3` / `Ref 3`. Normalisasi idempoten: prompt lama `image 3 is the background` otomatis
+dinaikkan ke bentuk start-frame saat dikirim.
+
 ## Verifikasi yang sudah dilakukan
 
 - `STUB_PROVIDER_PASSED`: server dijalankan dengan `VIDEO_PROVIDER=stub` + `.env` berisi
@@ -142,5 +170,7 @@ Nama route `/api/vidgen/*` dipertahankan demi kompatibilitas frontend; maknanya 
   panggilan berikutnya memakai cache (tidak mengunduh ulang).
 - `REF_BLOCK_DEDUP_PASSED`: prompt berisi dua blok (`Ref N` + `image N`) dan `image 3` dobel -> output hanya satu blok, 3 baris, `image 3` sekali, nama background dibuang (nexabot); `REF_BLOCK_DEDUP_VIDGEN_PASSED`: `Ref 1..3` + nama background utuh (vidgen) -> satu blok `Ref N: Nama`, tanpa token `image N`.
 - `CLIENT_REF_BLOCK_PASSED`: `sanitizeDramaPrompt()` (frontend) melakukan dedupe per nomor + membuang blok ganda untuk kedua gaya.
+- `RESOLUTION_PASSED`: adapter nexabot mengirim `resolution: 1080` (default), `720` bila payload atau `VIDEO_RESOLUTION=720`; tanpa override tetap 1080.
+- `BG_START_FRAME_PASSED`: `VIDEO_BG_AS_START_FRAME=on` -> `image 3 is the EXACT starting frame (frame 00:00)…`; `=off` -> `image 3 is the background.` (perilaku lama); prompt lama dinaikkan & idempoten.
 - `NO_UPLOAD_FOR_INLINE_PROVIDER_PASSED`: provider inline + karakter/background tanpa `assetId` -> **0** panggilan `/api/vidgen/upload`, refs `{id,name,kind}`, base64 diisi server. `VIDGEN_UPLOAD_STILL_WORKS_PASSED`: provider `vidgen` tetap upload 2 aset dan memakai `assetId` hasilnya.
 - `CHARACTER_INLINE_MEDIA_PASSED`: payload `{id,name,assetId,kind}` -> `media[]` berisi 3 gambar asli (544 KB / 311 KB / 4.1 MB base64), mode `i2v`; fallback by `name` dan by `assetId` juga jalan; referensi yang tidak ada di DB -> HTTP 400 dengan pesan jelas.

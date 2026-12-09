@@ -96,6 +96,7 @@ const vidgen = {
   defaultModel: 'gemini-omni-1.2-unlimited',
   defaultPublicBase: 'https://vidgen.id',
   defaultRefStyle: 'ref',
+  defaultResolution: '720p',
 
   async upload({ key, base64, mimeType, model, base }) {
     const buf = Buffer.from(base64, 'base64');
@@ -166,6 +167,7 @@ const nexabot = {
   defaultModel: 'omni_flash',
   defaultPublicBase: '',
   defaultRefStyle: 'image',
+  defaultResolution: '1080',
   needsInlineMedia: true,   // tidak ada /upload: gambar dikirim base64 per request
   canUpload: false,
 
@@ -173,7 +175,7 @@ const nexabot = {
     throw Object.assign(new Error('Provider nexabot tidak memakai upload aset; gambar dikirim inline (base64).'), { status: 400 });
   },
 
-  async generate({ key, base, model, prompt, references, duration, ratio, resolution }) {
+  async generate({ key, base, model, prompt, references, duration, ratio, resolution, defaultResolution }) {
     const media = (references || [])
       .map(r => (typeof r === 'object' ? (r.dataUri || r.base64) : null))
       .filter(Boolean)
@@ -185,7 +187,9 @@ const nexabot = {
     const mode = media.length === 0 ? 't2v' : (media.length === 1 ? 'sfv' : 'i2v');
     const ratioNum = /^\s*9\s*:\s*16/.test(String(ratio || '')) ? 2 : 1;
     const durNum = Math.min(15, Math.max(3, parseInt(duration, 10) || 15));
-    const resNum = parseInt(resolution, 10) >= 1080 ? 1080 : 720;
+    // Default 1080 untuk nexabot; bisa diturunkan lewat VIDEO_RESOLUTION=720. Dibatasi 720/1080.
+    const requestedRes = parseInt(resolution, 10) || parseInt(defaultResolution, 10) || 1080;
+    const resNum = requestedRes >= 1080 ? 1080 : 720;
     const body = {
       model: model || 'omni_flash',
       mode,
