@@ -1,20 +1,45 @@
-// server.js - Video to Prompt + MV + Palette + Vidgen + SQLite Library
-// Model Gemini: gemini-3.5-flash-lite
-// Model Vidgen: gemini-omni-1.2-unlimited, Base URL https://vidgen.id/api/v1
+// server.js - Video to Prompt + MV + Palette + Video provider (default: Vidgen) + SQLite Library
+// Konfigurasi vendor lewat .env (lihat .env.example). Default = perilaku lama (vidgen + gemini).
 const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+
+// Parser .env mini (tanpa dependency). Tidak menimpa env yang sudah di-set shell.
+(() => {
+  const envFile = path.join(__dirname, '.env');
+  if (!fs.existsSync(envFile)) return;
+  for (const line of fs.readFileSync(envFile, 'utf8').split('\n')) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+    if (!m || /^\s*#/.test(line)) continue;
+    if (!process.env[m[1]]) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+  }
+})();
+
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.static(__dirname));
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 const upload = multer({ dest: 'uploads/' });
-const GEMINI_MODEL = 'gemini-3.5-flash-lite';
-const VIDGEN_BASE = 'https://vidgen.id/api/v1';
-const VIDGEN_MODEL = 'gemini-omni-1.2-unlimited';
+const GEMINI_BASE = process.env.GEMINI_BASE || 'https://generativelanguage.googleapis.com/v1beta';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const VIDEO_PROVIDER = process.env.VIDEO_PROVIDER || 'vidgen';
+const VIDEO_BASE = process.env.VIDEO_BASE || '';
+const VIDEO_MODEL = process.env.VIDEO_MODEL || '';
+const VIDEO_PUBLIC_BASE = process.env.VIDEO_PUBLIC_BASE || '';
+const { getProvider, PROVIDERS, refLabel, faceRefLine, bgRefLine, toProviderStyle } = require('./providers');
+const videoProvider = getProvider(VIDEO_PROVIDER);
+const videoBase = VIDEO_BASE || videoProvider.defaultBase;
+const videoModel = VIDEO_MODEL || videoProvider.defaultModel;
+const videoPublicBase = VIDEO_PUBLIC_BASE || videoProvider.defaultPublicBase;
+// Gaya token referensi di prompt: 'ref' (Ref 1) atau 'image' (image 1). Kosong = ikut provider.
+const VIDEO_REF_STYLE = process.env.VIDEO_REF_STYLE || videoProvider.defaultRefStyle || 'ref';
+const REF_STYLE = VIDEO_REF_STYLE === 'image' ? 'image' : 'ref';
+// Background dipakai sebagai frame pertama (00:00) di prompt. Matikan dengan VIDEO_BG_AS_START_FRAME=off.
+const BG_AS_START_FRAME = String(process.env.VIDEO_BG_AS_START_FRAME || 'on').toLowerCase() !== 'off';
+const BG_OPTS = { startFrame: BG_AS_START_FRAME };
 
 // ===== SQLite Character Library =====
 let db = null;
@@ -87,7 +112,7 @@ async function callGemini(apiKey, prompt, images=[], maxTokens=1200) {
     if (label) parts.push({ text: label });
     if (b64) parts.push({ inlineData: { mimeType, data: b64 } });
   }
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`, {
+  const res = await fetch(`${GEMINI_BASE}/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       contents: [{ parts }],
@@ -257,59 +282,138 @@ Do not be too literal from lyrics.`;
   }
 });
 
-// ===== VIDGEN =====
+// ===== VIDEO PROVIDER (vendor-agnostik; detail vendor di providers.js) =====
+// Route lama /api/vidgen/* dipertahankan supaya frontend lama tetap jalan.
+const providerInfo = (req, res) => res.json({
+  provider: VIDEO_PROVIDER,
+  model: videoModel,
+  base: videoBase,
+  providers: Object.keys(PROVIDERS),
+  refStyle: REF_STYLE,
+  bgAsStartFrame: BG_AS_START_FRAME,
+  capabilities: { upload: videoProvider.canUpload !== false, inlineMedia: !!videoProvider.needsInlineMedia }
+});
+app.get('/api/video/provider', providerInfo);
+app.get('/api/vidgen/provider', providerInfo);
+
+// Cache hasil video di disk (vendor seperti nexabot menghapus file 30 menit setelah selesai).
+const MEDIA_DIR = path.join(__dirname, 'uploads');
+const mediaCache = new Map(); // jobId -> { file, at }
+function cacheFileName(jobId) {
+  return `vid_${String(jobId).replace(/[^A-Za-z0-9_-]/g, '_')}.mp4`;
+}
+async function downloadToCache(jobId, url, key) {
+  const hit = mediaCache.get(jobId);
+  if (hit && fs.existsSync(hit.file)) return `/uploads/${path.basename(hit.file)}`;
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  const headers = {};
+  if (key) {
+    // Vendor bisa minta x-api-key (nexabot) atau Bearer (vidgen).
+    headers['x-api-key'] = key;
+    headers.Authorization = `Bearer ${key}`;
+  }
+  const r = await fetch(url, { headers, redirect: 'follow' });
+  if (!r.ok) throw new Error(`Gagal mengunduh hasil (${r.status})`);
+  const buf = Buffer.from(await r.arrayBuffer());
+  if (!buf.length) throw new Error('Hasil kosong');
+  const file = path.join(MEDIA_DIR, cacheFileName(jobId));
+  fs.writeFileSync(file, buf);
+  mediaCache.set(jobId, { file, at: Date.now() });
+  return `/uploads/${path.basename(file)}`;
+}
+// Bagikan folder uploads (sebelumnya tidak pernah dipakai).
+app.use('/uploads', express.static(MEDIA_DIR, { maxAge: '1h' }));
+
+// Kalau provider mengirim media inline (tanpa assetId), lengkapi base64-nya dari SQLite.
+// Resolusi berlapis: id DB -> name -> kolom assetId (assetId beda namespace dengan id!).
+function lookupMediaRow(r) {
+  if (!db) return null;
+  const isBg = r.kind === 'background' || r.backgroundId || r.bgId;
+  const table = isBg ? 'backgrounds' : 'characters';
+  const key = (v) => (v === undefined || v === null ? '' : String(v).trim());
+  const queries = [];
+  if (key(r.id)) queries.push([`SELECT base64, thumbnail, name FROM ${table} WHERE id = ? LIMIT 1`, key(r.id)]);
+  if (key(r.name)) queries.push([`SELECT base64, thumbnail, name FROM ${table} WHERE name = ? LIMIT 1`, key(r.name)]);
+  const assetKey = key(r.assetId);
+  if (assetKey) queries.push([`SELECT base64, thumbnail, name FROM ${table} WHERE assetId = ? LIMIT 1`, assetKey]);
+  for (const [sql, val] of queries) {
+    try {
+      const row = db.prepare(sql).get(val);
+      if (row) return row;
+    } catch (e) { /* lanjut ke kandidat berikutnya */ }
+  }
+  return null;
+}
+function inlineRefData(refs) {
+  return (refs || []).map(r => {
+    if (typeof r === 'string') r = { assetId: r };
+    if (r.dataUri || r.base64) return r;
+    const row = lookupMediaRow(r);
+    const b64 = row && (row.base64 || row.thumbnail);
+    return { ...r, name: r.name || (row && row.name) || undefined, base64: b64 || undefined };
+  });
+}
+
 app.post('/api/vidgen/upload', async (req, res) => {
   try {
-    const { vidgenApiKey, file } = req.body;
-    if (!vidgenApiKey) return res.status(400).json({ error: 'Vidgen API Key wajib diisi' });
+    const { vidgenApiKey, videoApiKey, file } = req.body;
+    const key = vidgenApiKey || videoApiKey;
+    if (!key) return res.status(400).json({ error: 'Video API Key wajib diisi' });
     if (!file?.base64) return res.status(400).json({ error: 'File base64 wajib' });
-    const buf = Buffer.from(file.base64, 'base64');
-    const form = new FormData();
-    form.append('file', new Blob([buf], { type: 'image/jpeg' }), 'character.jpg');
-    form.append('model', VIDGEN_MODEL);
-    const r = await fetch(`${VIDGEN_BASE}/upload`, { method: 'POST', headers: { Authorization: `Bearer ${vidgenApiKey}` }, body: form });
-    const data = await r.json();
-    console.log('Vidgen upload:', r.status, JSON.stringify(data).slice(0,500));
-    if (!r.ok) return res.status(r.status).json({ error: data.message || data.error || 'Upload gagal', detail: data });
-    res.json(data);
-  } catch(e){ console.error(e); res.status(500).json({ error: e.message }); }
+    const out = await videoProvider.upload({ key, base64: file.base64, mimeType: file.mimeType, model: videoModel, base: videoBase });
+    console.log('Video upload:', VIDEO_PROVIDER, out.assetId, JSON.stringify(out.raw || {}).slice(0, 300));
+    // Bentuk respons lama (frontend membaca asset.id/asset.file_url atau id/file_url).
+    res.json({ asset: { id: out.assetId, file_url: out.assetUrl, url: out.assetUrl }, id: out.assetId, file_url: out.assetUrl, url: out.assetUrl, provider: VIDEO_PROVIDER, raw: out.raw });
+  } catch(e){ console.error(e); res.status(e.status || 500).json({ error: e.message, detail: e.detail }); }
 });
 
 app.post('/api/vidgen/generate', async (req, res) => {
   try {
-    const { vidgenApiKey, prompt, references, duration, ratio, resolution } = req.body;
-    if (!vidgenApiKey) return res.status(400).json({ error: 'Vidgen API Key wajib' });
-    // SATU template: frontend sudah bangun prompt final (Ref/@image konsisten + mapping benar).
-    // Server JANGAN menempel prefix Ref/@image lagi biar tidak dobel.
-    const finalPrompt = prompt || '';
-    const formattedRefs = (references||[]).map(r => {
-      const id = typeof r === 'string' ? r : (r.assetId || r.id);
-      const url = typeof r === 'object' && r.url ? r.url : null;
-      const fullUrl = url ? (url.startsWith('http') ? url : `https://vidgen.id${url}`) : `https://vidgen.id/api/media/${id}`;
-      return { type: 'image', assetId: id, url: fullUrl, file_url: fullUrl };
+    const { vidgenApiKey, videoApiKey, prompt, references, duration, ratio, resolution } = req.body;
+    const key = vidgenApiKey || videoApiKey;
+    if (!key) return res.status(400).json({ error: 'Video API Key wajib' });
+    // SATU template: frontend sudah bangun prompt final. Server tidak menempel prefix apa pun.
+    const bgIdx = (() => {
+      const arr = Array.isArray(references) ? references : [];
+      for (let i = arr.length - 1; i >= 0; i--) if (arr[i] && arr[i].kind === 'background') return i + 1;
+      return null;
+    })();
+    const finalPrompt = toProviderStyle(prompt || '', REF_STYLE, bgIdx, BG_OPTS);
+    console.log('Video generate prompt:', finalPrompt.slice(0, 500));
+    // Provider tanpa /upload (mis. nexabot) butuh base64: dilengkapi dari SQLite di sini.
+    const refsToSend = videoProvider.needsInlineMedia ? inlineRefData(references) : references;
+    if (videoProvider.needsInlineMedia) {
+      const missing = (refsToSend || []).filter(r => !r.base64 && !r.dataUri);
+      console.log('Video inline media:', refsToSend.length - missing.length, '/', refsToSend.length, 'referensi');
+      if (missing.length) {
+        const names = missing.map(r => r.name || r.id || r.assetId || '?').join(', ');
+        return res.status(400).json({
+          error: `Gambar referensi tidak ditemukan untuk: ${names}. Buka Library dan pastikan gambar/character sheet ada (atau upload ulang asetnya).`
+        });
+      }
+    }
+    const out = await videoProvider.generate({
+      key, base: videoBase, model: videoModel, publicBase: videoPublicBase,
+      prompt: finalPrompt, references: refsToSend, duration, ratio, resolution
     });
-    const idempotencyKey = 'idm_' + Math.random().toString(36).slice(2,10) + Date.now().toString(36);
-    const body = { model: VIDGEN_MODEL, prompt: finalPrompt, parameters: { duration: duration||'15', ratio: ratio||'16:9', resolution: resolution||'720p' }, references: formattedRefs, reference_images: formattedRefs.map(r=>r.url), images: formattedRefs.map(r=>r.url), idempotencyKey };
-    console.log('Vidgen generate prompt:', finalPrompt.slice(0,500));
-    console.log('Vidgen references:', JSON.stringify(formattedRefs));
-    const r = await fetch(`${VIDGEN_BASE}/generate`, { method: 'POST', headers: { Authorization: `Bearer ${vidgenApiKey}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    const data = await r.json();
-    console.log('Vidgen generate:', r.status, JSON.stringify(data).slice(0,800));
-    if (!r.ok) return res.status(r.status).json({ error: data.message || data.error || 'Generate gagal', detail: data });
-    const job = data.job || data;
-    res.json({ jobId: job.id || job.jobId, status: job.status, raw: data });
-  } catch(e){ console.error(e); res.status(500).json({ error: e.message }); }
+    if (!out.jobId) return res.status(502).json({ error: 'Provider tidak mengembalikan jobId', detail: out.raw });
+    res.json({ jobId: out.jobId, status: out.status, provider: VIDEO_PROVIDER, raw: out.raw });
+  } catch(e){ console.error(e); res.status(e.status || 500).json({ error: e.message, detail: e.detail }); }
 });
 
 app.get('/api/vidgen/jobs/:id', async (req, res) => {
   try {
-    const key = req.query.vidgenApiKey || req.headers['x-vidgen-key'];
-    if (!key) return res.status(400).json({ error: 'Vidgen API Key wajib' });
-    const r = await fetch(`${VIDGEN_BASE}/jobs/${req.params.id}`, { headers: { Authorization: `Bearer ${key}` } });
-    const data = await r.json();
-    const job = data.job || data;
-    res.json({ status: job.status, resultUrl: job.result?.url || job.resultUrl || null, errorMessage: job.errorMessage || job.error || null, raw: data });
-  } catch(e){ res.status(500).json({ error: e.message }); }
+    const key = req.query.vidgenApiKey || req.query.videoApiKey || req.headers['x-vidgen-key'] || req.headers['x-video-key'];
+    if (!key) return res.status(400).json({ error: 'Video API Key wajib' });
+    const out = await videoProvider.job({ key, base: videoBase, jobId: req.params.id });
+    // 'succeeded' | 'running' | 'failed' (dinormalisasi adapter, bentuk vendor apa pun).
+    // Hasil berupa endpoint download vendor (mis. nexabot) -> cache ke /uploads supaya tidak kedaluwarsa.
+    let resultUrl = out.resultUrl;
+    if (resultUrl && out.cacheRequired) {
+      resultUrl = await downloadToCache(req.params.id, resultUrl, key);
+    }
+    res.json({ status: out.status, resultUrl, errorMessage: out.errorMessage, progress: out.progress || null, provider: VIDEO_PROVIDER, raw: out.raw });
+  } catch(e){ res.status(e.status || 500).json({ error: e.message }); }
 });
 
 // ===== CHARACTER LIBRARY (SQLite) =====
@@ -688,7 +792,7 @@ app.post('/api/drama/generate', async (req, res) => {
     const bgName = hasBg ? resolvedBgs.map(b => b.name).join(', ') : '';
     // ===== TEMPLATE MINIMALIS (format yang terbukti jalan di Vidgen) =====
     // Tanpa header panjang, tanpa Camera/Position/Tone/Voice/Timeline/STRICT RULES.
-    const clipSkeleton = `${faceRefs.map(r => `Ref ${r.ref}: ${r.name}`).join('\n')}${hasBg ? `\nRef ${bgRef}: ${bgName}` : ''}
+    const clipSkeleton = `${faceRefs.map(r => faceRefLine(r.ref, r.name, REF_STYLE)).join('\n')}${hasBg ? `\n${bgRefLine(bgRef, bgName, REF_STYLE, BG_OPTS)}` : ''}
 
 Blok 1
 Focus on {speaker_1}. {action_1}.
@@ -719,11 +823,12 @@ OUTPUT SHAPE (mandatory, minimal - no extra sections):
 - Do NOT write "===CLIP 3===" or any further clip.
 
 REF LIST (mandatory, consistent):
-- ${nChars} character(s) selected, so faces are Ref 1..Ref ${nChars}${hasBg ? ` and background is Ref ${bgRef}. Face refs and background ref MUST use different numbers.` : '. NO background image was provided, so NEVER write a background Ref (no Ref ' + (nChars + 1) + ').'}
-${hasBg ? `- WRONG: Ref 1 = background + Ref 1 = [nama]. RIGHT: Ref 1 = [nama], Ref ${bgRef} = background.
-- Ref ${bgRef} must be a WIDE SHOT showing all characters + background. NEVER a close-up.
+- ${nChars} character(s) selected, so faces are ${refLabel(1, REF_STYLE)}..${refLabel(nChars, REF_STYLE)}${hasBg ? ` and background is ${refLabel(bgRef, REF_STYLE)}. Face refs and background ref MUST use different numbers.` : '. NO background image was provided, so NEVER write a background ref (no ' + refLabel(nChars + 1, REF_STYLE) + ').'}
+${hasBg ? `- WRONG: ${refLabel(1, REF_STYLE)} = background + ${refLabel(1, REF_STYLE)} = [nama]. RIGHT: ${refLabel(1, REF_STYLE)} = [nama], ${refLabel(bgRef, REF_STYLE)} = background.
+- ${refLabel(bgRef, REF_STYLE)} must be a WIDE SHOT showing all characters + background. NEVER a close-up.
+- ${BG_AS_START_FRAME ? `Blok 1 starts EXACTLY at frame 00:00 of the background ref: do not change framing, character positions, or camera angle in the first block.` : ''}
 - If the scene moves to a new location, do NOT reuse the old background ref: leave it empty or supply a photo of the new location.
-` : ''}- Exact lines to write: ${faceRefs.map(r => `Ref ${r.ref}: ${r.name}`).join(' / ')}${hasBg ? ` / Ref ${bgRef}: ${bgName}` : ''}
+` : ''}- Exact lines to write: ${faceRefs.map(r => faceRefLine(r.ref, r.name, REF_STYLE)).join(' / ')}${hasBg ? ` / ${bgRefLine(bgRef, bgName, REF_STYLE, BG_OPTS)}` : ''}
 
 EXACT BLOCK SHAPE (copy this structure, fill placeholders from the synopsis / edited text box):
 ${clipSkeleton}
@@ -828,49 +933,57 @@ ${singleClip ? '' : '===CLIP 2===\n(SAME Ref list + SAME 3-block shape, only blo
         .filter(line => !/^\s*(?:Generate ONE continuous|Camera:|Position\b|Tone:|Voice\b|Staging\b|Timeline:|STRICT RULES|===CLIP|-\s*[^:\n]{1,60}:)/i.test(line))
         .join('\n');
 
-      // (2) Token referensi: @imageN -> Ref N, deklarasi -> "Ref N: Nama".
-      out = out.replace(/@image\s*(\d+)/gi, (m, n) => `Ref ${n}`);
+      // (2) Token referensi dinormalisasi ke gaya provider (Ref N / image N).
+      out = out.replace(/@image\s*(\d+)/gi, (m, n) => refLabel(n, REF_STYLE));
+      const REF_LINE_RE = /^(?:Ref|image)\s*(\d+)\s*(?:is|=|:)\s*(.+)$/i;
       const faceNumByName = new Map(faceRefs.map(r => [String(r.name).toLowerCase(), String(r.ref)]));
       const nameByLower = new Map([...faceRefs.map(r => [String(r.name).toLowerCase(), r.name]), ...(hasBg ? [[String(bgName).toLowerCase(), bgName]] : [])]);
-      const bgRe = /^(the\s+)?(exact\s+)?(background|wide shot)\b/i;
+      const bgRe = /^(the\s+)?(exact\s+)?(background|wide shot|starting frame)\b/i;
       const numMap = new Map();
       out = out.split('\n').map(line => {
-        const m = line.trim().match(/^Ref\s*(\d+)\s*(?:is|=|:)\s*(.+)$/i);
+        const m = line.trim().match(REF_LINE_RE);
         if (!m) return line;
         const oldNum = m[1];
-        const rawName = m[2].split(/\.\s|\.$|,|;|\bUse Ref\b/i)[0].trim();
+        const rawName = m[2].split(/\.\s|\.$|,|;|\bUse (?:Ref|image)\b/i)[0].trim();
         if (bgRe.test(rawName) || /background/i.test(rawName)) {
           if (!hasBg) return null;
           numMap.set(oldNum, String(bgRef));
-          return `Ref ${bgRef}: ${bgName}`;
+          return bgRefLine(bgRef, bgName, REF_STYLE, BG_OPTS);
         }
         const hit = nameByLower.get(rawName.toLowerCase());
         if (!hit) return null; // nama tidak dipilih -> tidak ada gambar referensinya
         const n = faceNumByName.get(hit.toLowerCase()) || (hasBg ? String(bgRef) : null);
         if (!n) return null;
         numMap.set(oldNum, n);
-        return `Ref ${n}: ${hit}`;
+        return faceRefLine(n, hit, REF_STYLE);
       }).filter(l => l !== null).join('\n');
 
-      // Nomor Ref di body ikut nomor baru (placeholder dulu, hindari tabrakan 1->2 & 2->1).
+      // Nomor referensi di body ikut nomor baru (placeholder dulu, hindari tabrakan 1->2 & 2->1).
       if (numMap.size) {
-        out = out.replace(/\bRef\s+(\d+)\b/g, (m, n) => (numMap.has(n) ? `\u0000${numMap.get(n)}\u0000` : m));
-        out = out.replace(/\u0000(\d+)\u0000/g, 'Ref $1');
+        out = out.replace(/\b(?:Ref|image)\s+(\d+)\b/gi, (m, n) => (numMap.has(n) ? `\u0000${numMap.get(n)}\u0000` : m));
+        out = out.replace(/\u0000(\d+)\u0000/g, (m, n) => refLabel(n, REF_STYLE));
       }
 
-      // Ref list wajib lengkap + tanpa duplikat, urut nomor.
-      const required = [...faceRefs.map(r => `Ref ${r.ref}: ${r.name}`), ...(hasBg ? [`Ref ${bgRef}: ${bgName}`] : [])];
-      const seenRef = new Set();
-      const refs = [];
+      // Daftar referensi wajib lengkap + dedupe per NOMOR (bukan per teks), urut nomor.
+      const required = [...faceRefs.map(r => faceRefLine(r.ref, r.name, REF_STYLE)), ...(hasBg ? [bgRefLine(bgRef, bgName, REF_STYLE, BG_OPTS)] : [])];
+      const isRefLine = (t) => /^(?:Ref\s*\d+\s*:|image\s*\d+\s+(?:is|=))/i.test(t);
+      const refByNum = new Map();
+      let beforeBlock = true;
       for (const line of out.split('\n')) {
         const t = line.trim();
-        if (!/^Ref\s*\d+\s*:/i.test(t)) continue;
-        if (seenRef.has(t)) continue;
-        seenRef.add(t);
-        refs.push(t);
+        if (/^Blok\s*[123]\b/i.test(t)) { beforeBlock = false; continue; }
+        if (!isRefLine(t)) continue;
+        const n = (t.match(/\d+/) || [])[0];
+        if (!n) continue;
+        if (!refByNum.has(n)) refByNum.set(n, beforeBlock ? t : null); // baris ref setelah Blok 1 dibuang
       }
-      for (const line of required) if (!seenRef.has(line)) refs.push(line);
-      refs.sort((a, b) => Number(a.match(/\d+/)[0]) - Number(b.match(/\d+/)[0]));
+      for (const line of required) {
+        const n = (line.match(/\d+/) || [])[0];
+        if (n && !refByNum.get(n)) refByNum.set(n, line);
+      }
+      const refs = [...refByNum.keys()].sort((a, b) => Number(a) - Number(b))
+        .map(n => refByNum.get(n))
+        .filter(Boolean);
 
       // (3) Placeholder kurung siku/kurawal dibuang.
       out = out.replace(/\{[^{}\n]*\}/g, '').replace(/\[[^\]\n]{0,80}\]/g, '').replace(/[\[\]{}]/g, '');
@@ -903,7 +1016,7 @@ ${singleClip ? '' : '===CLIP 2===\n(SAME Ref list + SAME 3-block shape, only blo
           continue;
         }
         if (!cur) continue;                                            // teks sebelum Blok 1 dibuang
-        if (!t || RULE_RE.test(t) || /^Ref\s*\d+\s*:/i.test(t)) continue;
+        if (!t || RULE_RE.test(t) || isRefLine(t)) continue;
         cur.lines.push(t);
       }
       if (!blocks.length) return '';
@@ -921,7 +1034,7 @@ ${singleClip ? '' : '===CLIP 2===\n(SAME Ref list + SAME 3-block shape, only blo
         });
         return `${b.label}\n${lines.join('\n')}`;
       }).join('\n\n');
-      return `${refs.join('\n')}\n\n${body}\n${audioLines(ambient).join('\n')}`;
+      return toProviderStyle(`${refs.join('\n')}\n\n${body}\n${audioLines(ambient).join('\n')}`, REF_STYLE, hasBg ? bgRef : null, BG_OPTS);
     };
     clip1 = sanitizeFinal(clip1);
     clip2 = singleClip ? '' : sanitizeFinal(clip2);

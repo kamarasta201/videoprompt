@@ -2,3 +2,4 @@
 .env.local
 *.key
 node_modules/
+uploads/

@@ -2,6 +2,8 @@
 let mvCharacters = []; window.mvCharacters = mvCharacters;
 let lockedPalette = [];
 let vidgenApiKey = localStorage.getItem('vidgenApiKey') || '';
+// Kemampuan provider video aktif (diisi dari /api/video/provider). Default: anggap bisa upload.
+let videoCapabilities = { upload: true, inlineMedia: false, refStyle: 'ref' };
 let geminiKeys = JSON.parse(localStorage.getItem('geminiKeys') || '[]');
 if (!geminiKeys.length && localStorage.getItem('geminiApiKey')) geminiKeys = [localStorage.getItem('geminiApiKey')];
 let geminiApiKey = geminiKeys[0] || '';
@@ -227,7 +229,7 @@ async function loadCharacterLibrary(){
           const thumb = (c.thumbnail && c.thumbnail.length < 30000) ? c.thumbnail : '';
           item.innerHTML = `${thumb ? `<img src="data:image/jpeg;base64,${thumb}" alt="${escHtml(c.name)}">` : `<div class="no-thumb">No thumb</div>`}`
             + `<button type="button" class="mv-chip-x" title="Hapus karakter" aria-label="Hapus ${escHtml(c.name)}">&times;</button>`
-            + `<button type="button" class="mv-chip-re" title="Upload ulang aset ke Vidgen" aria-label="Upload ulang aset ${escHtml(c.name)}">&#8635;</button>`
+            + (videoCapabilities.upload ? `<button type="button" class="mv-chip-re" title="Upload ulang aset ke provider video" aria-label="Upload ulang aset ${escHtml(c.name)}">&#8635;</button>` : '')
             + `<div class="mv-char-name">${escHtml(c.name)}</div>`
             + `<div class="mv-char-state" style="color:${isSelected ? '#16a34a' : '#999'}">${isSelected ? 'Terpilih' : 'Klik untuk pilih'}</div>`;
           const x = item.querySelector('.mv-chip-x');
@@ -280,7 +282,7 @@ async function deleteCharacterFromLibrary(id, name){
 // akun/key Vidgen yang sekarang. Generate TIDAK memanggil ini otomatis.
 async function reuploadCharacterAsset(id, name){
   const apiKey = vidgenApiKey || localStorage.getItem('vidgenApiKey') || document.getElementById('vidgenKey')?.value;
-  if (!apiKey) return alert('Isi Vidgen API Key dulu');
+  if (!apiKey) return alert('Isi Video API Key dulu');
   if (!confirm(`Upload ulang aset ${name} ke Vidgen?`)) return;
   try {
     const det = await (await fetch(`/api/characters/${encodeURIComponent(id)}`)).json();
@@ -312,7 +314,7 @@ async function reuploadCharacterAsset(id, name){
 // Upload ulang aset background ke Vidgen (manual), alur sama dengan karakter.
 async function reuploadBackgroundAsset(id, name){
   const apiKey = vidgenApiKey || localStorage.getItem('vidgenApiKey') || document.getElementById('vidgenKey')?.value;
-  if (!apiKey) return alert('Isi Vidgen API Key dulu');
+  if (!apiKey) return alert('Isi Video API Key dulu');
   if (!confirm(`Upload ulang aset background ${name} ke Vidgen?`)) return;
   try {
     const det = await (await fetch(`/api/backgrounds/${encodeURIComponent(id)}`)).json();
@@ -348,7 +350,7 @@ async function pickFromLibrary(elOrIdx, id){
   const r = await fetch(`/api/characters/${id}`);
   const d = await r.json();
   const c = d.character; if (!c) return;
-  mvCharacters[idx].name = c.name; mvCharacters[idx].gender = c.gender || ''; mvCharacters[idx].remark = c.remark || ''; mvCharacters[idx].assetId = c.assetId; mvCharacters[idx].assetUrl = c.assetUrl; mvCharacters[idx].base64 = c.base64; mvCharacters[idx].thumbnail = c.thumbnail;
+  mvCharacters[idx].id = c.id; mvCharacters[idx].name = c.name; mvCharacters[idx].gender = c.gender || ''; mvCharacters[idx].remark = c.remark || ''; mvCharacters[idx].assetId = c.assetId; mvCharacters[idx].assetUrl = c.assetUrl; mvCharacters[idx].base64 = c.base64; mvCharacters[idx].thumbnail = c.thumbnail;
   window.mvCharacters = mvCharacters;
   const nameEl = slot.querySelector('.char-name'); const genderEl = slot.querySelector('.char-gender'); const remarkEl = slot.querySelector('.char-remark'); const statusEl = slot.querySelector('.char-status');
   if (nameEl) nameEl.value = c.name; if (genderEl) genderEl.value = c.gender || ''; if (remarkEl) remarkEl.value = c.remark || ''; if (statusEl) statusEl.textContent = 'OK dari Library: ' + c.name + ' (' + (c.remark||'') + ') - assetId sudah ada';
@@ -572,7 +574,7 @@ async function generateVidgenVideo(sceneIndex){
   const st = vidgenState(btn);
 
   const apiKey = vidgenApiKey || localStorage.getItem('vidgenApiKey') || document.getElementById('vidgenKey')?.value;
-  if(!apiKey) return alert('Isi Vidgen API Key dulu');
+  if(!apiKey) return alert('Isi Video API Key dulu');
   // Ambil isi TERKINI dari textarea. WAJIB .value, bukan .innerText:
   // innerText di <textarea> mengembalikan teks default, BUKAN yang sudah diedit user.
   const promptChunks = [promptText('chunk0-prompt'), promptText('chunk1-prompt')];
@@ -597,7 +599,7 @@ async function generateVidgenVideo(sceneIndex){
     const references=[];
     for(const ch of charsToSend){
       // Reuse assetId yang udah ada, JANGAN upload ulang ke Vidgen.
-      if (ch.assetId) { references.push({assetId: ch.assetId, url: ch.assetUrl}); continue; }
+      if (ch.assetId || !videoCapabilities.upload) { references.push({id: ch.id, name: ch.name, assetId: ch.assetId || '', url: ch.assetUrl || ''}); continue; }
       // Cuma karakter baru (belum ada assetId) yang diupload sekali.
       const uploadRes=await fetch('/api/vidgen/upload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vidgenApiKey:apiKey,file:{base64:ch.base64}})});
       const uploadData=await uploadRes.json();
@@ -606,7 +608,7 @@ async function generateVidgenVideo(sceneIndex){
       const assetUrl=(uploadData.asset&& (uploadData.asset.file_url || uploadData.asset.url)) || uploadData.file_url || uploadData.url;
       ch.assetId = assetId; ch.assetUrl = assetUrl;
       try { await fetch('/api/characters', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: ch.name, gender: ch.gender||'', remark: ch.remark||'', assetId, assetUrl, base64: ch.base64, thumbnail: ch.thumbnail||'' }) }); loadCharacterLibrary(); } catch(e){ console.log('Gagal simpan ke library:', e.message); }
-      references.push({assetId, url: assetUrl});
+      references.push({id: ch.id, name: ch.name, assetId, url: assetUrl});
     }
     const generateRes=await fetch('/api/vidgen/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vidgenApiKey:apiKey,prompt:promptChunks[sceneIndex],references,characterNames:charNames,duration:'15',ratio:'9:16',palette:lockedPalette})});
     const genData=await generateRes.json();
@@ -894,8 +896,27 @@ async function onDramaEpisodeChange(){
   renderDramaCharacterLibrary();
   renderDramaSelectedBgs();
   renderDramaBgLibrary();
+  // Prompt lama (bisa masih gaya Ref / dobel) dirapikan sesuai provider aktif sebelum tampil.
+  normalizeLoadedDramaPrompts();
   const st = document.getElementById('dramaSaveStatus');
   if (st) st.textContent = `Episode ${ep.episode_number} dimuat dari SQLite.`;
+}
+
+// Rapikan prompt yang dimuat dari SQLite agar cocok dengan gaya provider aktif
+// (tanpa mengubah DB sampai user menekan Simpan Episode).
+function normalizeLoadedDramaPrompts(){
+  const refMap = [
+    ...dramaSelectedChars.slice(0, 3).map(c => ({ kind: 'face', name: c.name })),
+    ...dramaSelectedBackgrounds.map(b => ({ kind: 'background', name: b.name }))
+  ];
+  for (const id of ['dramaClip1', 'dramaClip2']) {
+    const cur = promptText(id);
+    if (!cur.trim()) continue;
+    // Hanya rapikan kalau memang ada baris referensi (jangan sentuh prompt tanpa Ref).
+    if (!/(?:^|\n)\s*(?:Ref|image)\s*\d+/i.test(cur)) continue;
+    const fixed = sanitizeDramaPrompt(cur, refMap);
+    if (fixed && fixed !== cur) { const el = document.getElementById(id); if (el) el.value = fixed; }
+  }
 }
 
 function renderDramaCharacterLibrary(){
@@ -922,7 +943,7 @@ function renderDramaCharacterLibrary(){
     const thumb = (c.thumbnail && c.thumbnail.length < 30000) ? c.thumbnail : '';
     chip.innerHTML = `${thumb ? `<img src="data:image/jpeg;base64,${thumb}" alt="${escHtml(c.name)}">` : `<div class="no-thumb">No thumb</div>`}`
       + `<button type="button" class="drama-chip-x" title="Hapus karakter" aria-label="Hapus ${escHtml(c.name)}">&times;</button>`
-      + `<button type="button" class="drama-chip-re" title="Upload ulang aset ke Vidgen" aria-label="Upload ulang aset ${escHtml(c.name)}">&#8635;</button>`
+      + (videoCapabilities.upload ? `<button type="button" class="drama-chip-re" title="Upload ulang aset ke provider video" aria-label="Upload ulang aset ${escHtml(c.name)}">&#8635;</button>` : '')
       + `<div style="font-size:12px;font-weight:600">${escHtml(c.name)}</div>`
       + `<div style="font-size:10.5px;color:var(--dim)">${escHtml(c.type || 'Bebas')}</div>`
       + `<div style="font-size:10px;color:${isSel ? '#16a34a' : '#777'}">${isSel ? 'Terpilih' : (c.assetId ? 'assetId OK' : 'Belum upload')}</div>`
@@ -987,7 +1008,7 @@ function renderDramaSelectedChars(){
     card.className = 'drama-selected-card';
     card.innerHTML = `
       <div class="drama-selected-head">
-        <strong>${escHtml(c.name)} <span style="font-size:11px;font-weight:400;color:var(--dim)">${c.assetId ? '(assetId: '+escHtml(c.assetId)+')' : '(belum ada assetId)'}</span></strong>
+        <strong>${escHtml(c.name)} <span style="font-size:11px;font-weight:400;color:var(--dim)">${videoCapabilities.upload ? (c.assetId ? '(assetId: '+escHtml(c.assetId)+')' : '(belum ada assetId)') : '(gambar siap - inline)'}</span></strong>
         <button type="button" class="btn-mini" onclick="removeDramaChar(${idx})">Hapus</button>
       </div>
       <label>Tipe Karakter (teks bebas)</label>
@@ -1105,7 +1126,7 @@ function renderDramaBgLibrary(){
     const thumb = (b.thumbnail && b.thumbnail.length < 30000) ? b.thumbnail : '';
     chip.innerHTML = `${thumb ? `<img src="data:image/jpeg;base64,${thumb}" alt="${escHtml(b.name)}">` : `<div class="no-thumb">No thumb</div>`}`
       + `<button type="button" class="drama-chip-x" title="Hapus background" aria-label="Hapus ${escHtml(b.name)}">&times;</button>`
-      + `<button type="button" class="drama-chip-re" title="Upload ulang aset ke Vidgen" aria-label="Upload ulang aset ${escHtml(b.name)}">&#8635;</button>`
+      + (videoCapabilities.upload ? `<button type="button" class="drama-chip-re" title="Upload ulang aset ke provider video" aria-label="Upload ulang aset ${escHtml(b.name)}">&#8635;</button>` : '')
       + `<div style="font-size:12px;font-weight:600">${escHtml(b.name)}</div>`
       + `<div style="font-size:10px;color:${isSel ? '#16a34a' : '#777'}">${isSel ? 'Terpilih' : (b.assetId ? 'assetId OK' : 'Belum upload')}</div>`
       + (isSel ? `<button type="button" class="drama-chip-unpick">Batal Pilih</button>` : '');
@@ -1163,7 +1184,7 @@ function renderDramaSelectedBgs(){
     card.className = 'drama-selected-card';
     card.innerHTML = `
       <div class="drama-selected-head">
-        <strong>${escHtml(b.name)} <span style="font-size:11px;font-weight:400;color:var(--dim)">${b.assetId ? '(assetId: '+escHtml(b.assetId)+')' : '(belum ada assetId)'}</span></strong>
+        <strong>${escHtml(b.name)} <span style="font-size:11px;font-weight:400;color:var(--dim)">${videoCapabilities.upload ? (b.assetId ? '(assetId: '+escHtml(b.assetId)+')' : '(belum ada assetId)') : '(gambar siap - inline)'}</span></strong>
         <button type="button" class="btn-mini" onclick="removeDramaBg(${idx})">Hapus</button>
       </div>
     `;
@@ -1328,11 +1349,21 @@ async function saveDramaEpisode(){
 // Rapikan output prompt drama ke bentuk minimalis: daftar "Ref N: Nama" (Ref 1..N wajah,
 // lalu background), tanpa header/section (Generate ONE..., Camera:, Position:, Tone:, Voice:, Timeline:).
 // Mapping DARI DEKLARASI ("Ref N is Nama" / "Ref N = Nama" / "Ref N: Nama"), bukan kedekatan nama.
+function refToken(n, style){
+  return style === 'image' ? `image ${n}` : `Ref ${n}`;
+}
+function faceRefText(n, name, style){
+  return style === 'image' ? `image ${n} is ${name}. Use image ${n} ONLY for ${name}'s face.` : `Ref ${n}: ${name}`;
+}
+function bgRefText(n, name, style){
+  return style === 'image' ? `image ${n} is the background. Use image ${n} ONLY for the background, NEVER for a face.` : `Ref ${n}: ${name}`;
+}
 function sanitizeDramaPrompt(prompt, refMap) {
   let out = String(prompt || '');
   if (!out.trim()) return out;
+  const style = (videoCapabilities && videoCapabilities.refStyle === 'image') ? 'image' : 'ref';
 
-  out = out.replace(/@image\s*(\d+)/gi, (m, n) => `Ref ${n}`);
+  out = out.replace(/@image\s*(\d+)/gi, (m, n) => refToken(n, style));
   // Buang header/section yang tidak boleh ada di output minimalis.
   out = out.split('\n')
     .filter(line => !/^\s*(?:Generate ONE continuous|Camera:|Position\b|Tone:|Voice\b|Staging\b|Timeline:|STRICT RULES|===CLIP|-\s*[^:\n]{1,60}:)/i.test(line))
@@ -1358,38 +1389,40 @@ function sanitizeDramaPrompt(prompt, refMap) {
     return list.slice().sort((a, b) => b.length - a.length).find(n => String(n).toLowerCase() === low);
   };
 
-  const declRe = /^Ref (\d+)\s*(?:is|=|:)\s*([^.\n]+)(?:\.[^\n]*)?$/gim;
+  const declRe = /^(?:Ref|image)\s*(\d+)\s*(?:is|=|:)\s*([^.\n]+)(?:\.[^\n]*)?$/gim;
   const numMap = new Map();
   out = out.replace(declRe, (line, oldNum, rawName) => {
     const name = String(rawName).replace(/\.$/, '').trim();
     const hit = known(faceNames, name) || known(bgNames, name);
     if (!hit) return '';                       // nama tidak dipilih -> tidak ada gambarnya
     numMap.set(String(oldNum), numOf(hit));
-    return `Ref ${numOf(hit)}: ${hit}`;
+    return bgNames.includes(hit)
+      ? bgRefText(numOf(hit), hit, style)
+      : faceRefText(numOf(hit), hit, style);
   });
 
   // Semua token "Ref <lama>" di body ikut nomor baru (hindari tabrakan 1->2 & 2->1).
   if (numMap.size) {
-    out = out.replace(/\bRef\s+(\d+)\b/g, (m, n) => (numMap.has(n) ? `\u0000${numMap.get(n)}\u0000` : m));
-    out = out.replace(/\u0000(\d+)\u0000/g, 'Ref $1');
+    out = out.replace(/\b(?:Ref|image)\s+(\d+)\b/gi, (m, n) => (numMap.has(n) ? `\u0000${numMap.get(n)}\u0000` : m));
+    out = out.replace(/\u0000(\d+)\u0000/g, (m, n) => refToken(n, style));
   }
 
-  // Baris Ref wajib lengkap, urut nomor, tanpa duplikat.
-  const seen = new Set();
-  const refs = [];
+  // Baris Ref wajib lengkap, urut nomor, dedupe per NOMOR (bukan per teks).
+  const refByNum = new Map();
   for (const line of out.split('\n')) {
     const t = line.trim();
-    if (!/^Ref\s*\d+\s*:/i.test(t) || seen.has(t)) continue;
-    seen.add(t);
-    refs.push(t);
+    if (!/^(?:Ref\s*\d+\s*:|image\s*\d+\s+(?:is|=))/i.test(t)) continue;
+    const n = (t.match(/\d+/) || [])[0];
+    if (n && !refByNum.has(n)) refByNum.set(n, t);
   }
   for (let i = 0; i < order.length; i++) {
     const name = order[i];
-    if (!refs.some(r => r.replace(/^Ref\s*\d+\s*:\s*/, '') === name)) refs.push(`Ref ${i + 1}: ${name}`);
+    const num = String(i + 1);
+    if (!refByNum.get(num)) refByNum.set(num, bgNames.includes(name) ? bgRefText(i + 1, name, style) : faceRefText(i + 1, name, style));
   }
-  refs.sort((a, b) => Number(a.match(/\d+/)[0]) - Number(b.match(/\d+/)[0]));
+  const refs = [...refByNum.keys()].sort((a, b) => Number(a) - Number(b)).map(n => refByNum.get(n));
   const body = out.split('\n')
-    .filter(l => !/^Ref\s*\d+\s*:/i.test(l.trim()))
+    .filter(l => !/^(?:Ref\s*\d+\s*:|image\s*\d+\s+(?:is|=))/i.test(l.trim()))
     .join('\n').replace(/\n{3,}/g, '\n\n').trim();
   return `${refs.join('\n')}\n\n${body}`.trim();
 }
@@ -1402,7 +1435,7 @@ async function generateDramaVideo(sceneIndex){
   const st = vidgenState(btn);
 
   const apiKey = vidgenApiKey || localStorage.getItem('vidgenApiKey') || document.getElementById('vidgenKey')?.value;
-  if (!apiKey) return alert('Isi Vidgen API Key dulu');
+  if (!apiKey) return alert('Isi Video API Key dulu');
 
   const promptVal = promptText(sceneIndex === 0 ? 'dramaClip1' : 'dramaClip2');
   if (!promptVal || !promptVal.trim()) return alert('Prompt Clip masih kosong — Generate atau isi prompt dulu');
@@ -1419,15 +1452,16 @@ async function generateDramaVideo(sceneIndex){
     const references = [];
     const refMap = []; // { kind:'face'|'background', name }
     for (const ch of dramaSelectedChars.slice(0, 3)) {
-      if (ch.assetId) {
-        references.push({ assetId: ch.assetId, url: ch.assetUrl || '' });
+      // Provider tanpa /upload (mis. nexabot): kirim id+name, base64 dilengkapi server dari SQLite.
+      if (ch.assetId || !videoCapabilities.upload) {
+        references.push({ id: ch.id, name: ch.name, assetId: ch.assetId || '', url: ch.assetUrl || '', kind: 'face' });
         refMap.push({ kind: 'face', name: ch.name });
         continue;
       }
       const det = await (await fetch(`/api/characters/${encodeURIComponent(ch.id)}`)).json();
       const b64 = det?.character?.base64;
       if (!b64) throw new Error(`Karakter ${ch.name} belum punya character sheet / assetId.`);
-      btn.textContent = `Uploading ${ch.name}...`;
+      btn.textContent = videoCapabilities.upload ? `Uploading ${ch.name}...` : 'Menyiapkan referensi...';
       const upRes = await fetch('/api/vidgen/upload', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ vidgenApiKey: apiKey, file: { base64: b64 } })
@@ -1441,20 +1475,21 @@ async function generateDramaVideo(sceneIndex){
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: ch.name, assetId, assetUrl })
       });
-      references.push({ assetId, url: assetUrl });
+      references.push({ id: ch.id, name: ch.name, assetId, url: assetUrl, kind: 'face' });
       refMap.push({ kind: 'face', name: ch.name });
     }
 
     for (const bg of dramaSelectedBackgrounds) {
-      if (bg.assetId) {
-        references.push({ assetId: bg.assetId, url: bg.assetUrl || '' });
+      // Provider tanpa /upload: kirim id+name, base64 dilengkapi server (inlineRefData).
+      if (bg.assetId || !videoCapabilities.upload) {
+        references.push({ id: bg.id, name: bg.name, assetId: bg.assetId || '', url: bg.assetUrl || '', kind: 'background' });
         refMap.push({ kind: 'background', name: bg.name });
         continue;
       }
       const det = await (await fetch(`/api/backgrounds/${encodeURIComponent(bg.id)}`)).json();
       const b64 = det?.background?.base64;
       if (!b64) throw new Error(`Background ${bg.name} belum punya gambar.`);
-      btn.textContent = `Uploading bg ${bg.name}...`;
+      btn.textContent = videoCapabilities.upload ? `Uploading bg ${bg.name}...` : 'Menyiapkan referensi...';
       const upRes = await fetch('/api/vidgen/upload', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ vidgenApiKey: apiKey, file: { base64: b64 } })
@@ -1468,7 +1503,7 @@ async function generateDramaVideo(sceneIndex){
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: bg.name, assetId, assetUrl })
       });
-      references.push({ assetId, url: assetUrl });
+      references.push({ id: bg.id, name: bg.name, assetId, url: assetUrl, kind: 'background' });
       refMap.push({ kind: 'background', name: bg.name });
     }
 
@@ -1534,4 +1569,18 @@ document.addEventListener('DOMContentLoaded',()=>{
   loadCharacterLibrary();
   loadDramas();
   loadBackgroundLibrary();
+  loadVideoProviderInfo();
 });
+
+// Info provider video aktif (dari .env di server). Tidak wajib ada.
+async function loadVideoProviderInfo(){
+  try{
+    const d = await (await fetch('/api/video/provider')).json();
+    if (d && d.capabilities) videoCapabilities = { ...videoCapabilities, ...d.capabilities };
+    if (d && d.refStyle) videoCapabilities.refStyle = d.refStyle === 'image' ? 'image' : 'ref';
+    const el = document.getElementById('videoProviderInfo');
+    if (el) el.textContent = d.provider
+      ? `Provider aktif: ${d.provider}${d.model ? ' / ' + d.model : ''}.${d.capabilities && d.capabilities.upload === false ? ' Aset dikirim langsung (base64), tanpa upload.' : ''}`
+      : '';
+  }catch(e){ console.log('Provider info gagal:', e.message); }
+}

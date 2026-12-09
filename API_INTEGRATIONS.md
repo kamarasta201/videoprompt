@@ -7,7 +7,7 @@
 | Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `gemini-3.5-flash-lite` | API key di **query string** |
 | Vidgen | `https://vidgen.id/api/v1` | `gemini-omni-1.2-unlimited` | `Authorization: Bearer <key>` |
 
-Konstanta di `server.js:15-17`.
+Konfigurasi ada di `.env` (lihat `PROVIDERS.md` dan `.env.example`). Adapter vendor ada di `providers.js`.
 
 ## 1. Gemini `generateContent`
 

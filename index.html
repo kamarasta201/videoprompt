@@ -359,9 +359,9 @@ button:disabled{opacity:.45;cursor:progress}
         <p class="hint">Satu key per baris, boleh dari akun berbeda. Kalau satu key kena rate limit, otomatis pindah ke key berikutnya.</p>
       </div>
       <div>
-        <label for="vidgenKey">Vidgen key</label>
-        <input id="vidgenKey" type="password" placeholder="vg_..." autocomplete="off">
-        <p class="hint">Dipakai untuk upload character sheet dan generate video.</p>
+        <label for="vidgenKey">Video API key</label>
+        <input id="vidgenKey" type="password" placeholder="kunci API video..." autocomplete="off">
+        <p class="hint">Dipakai untuk upload character sheet dan generate video. <span id="videoProviderInfo"></span></p>
         <button class="btn-primary" onclick="saveKeys()">Simpan keys</button>
       </div>
     </div>
